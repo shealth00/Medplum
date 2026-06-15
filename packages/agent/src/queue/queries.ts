@@ -36,18 +36,27 @@ export const FIND_SEEN_BY_CONTROL_ID = `
 /**
  * FIFO claim: flip the lowest-id queued row for a channel to `processing` in one
  * statement. The inner SELECT is served by `idx_inbound_channel_state_id`.
+ *
+ * The `next_attempt_at` backoff predicate sits on the OUTER update, not the
+ * inner select, on purpose: a head row still waiting out its retry backoff
+ * blocks the whole channel (claim returns null) instead of letting younger rows
+ * skip ahead. That head-of-line blocking preserves the per-channel FIFO
+ * ordering guarantee across retries. The claim also clears `next_attempt_at` so
+ * a re-claimed retry row carries no stale schedule.
  */
 export const CLAIM_NEXT = `
   UPDATE inbound_hl7_messages
      SET state = 'processing',
          processing_started_at = ?,
-         attempt_count = attempt_count + 1
+         attempt_count = attempt_count + 1,
+         next_attempt_at = NULL
    WHERE id = (
      SELECT id FROM inbound_hl7_messages
       WHERE channel_name = ? AND state = 'queued'
       ORDER BY id ASC
       LIMIT 1
    )
+   AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
    RETURNING *
 `;
 
@@ -66,8 +75,10 @@ export const LIST_QUEUED_IDS_FOR_CHANNEL = `
 `;
 
 /**
- * Crash recovery: mark rows left mid-flight (`processing`) as `failed`. The
- * `WHERE state` scan (no channel filter) is served by `idx_inbound_state_processed_at`.
+ * Crash recovery (non-guaranteed channels): mark rows left mid-flight
+ * (`processing`) as `failed` for operator review — `interrupted` is ambiguous,
+ * so it is never silently auto-retried. The `WHERE state` scan (no channel
+ * filter) is served by `idx_inbound_state_processed_at`.
  */
 export const RECOVER_PROCESSING = `
   UPDATE inbound_hl7_messages
@@ -75,7 +86,24 @@ export const RECOVER_PROCESSING = `
          errored_at = ?,
          last_error = COALESCE(last_error, 'interrupted: process restart while processing'),
          error_code = COALESCE(error_code, '${QueueErrorCode.Interrupted}')
-   WHERE state = 'processing'
+   WHERE state = 'processing' AND guaranteed_delivery = 0
+`;
+
+/**
+ * Crash recovery (guaranteed-delivery channels): the operator asked us to keep
+ * trying until upstream gives a definitive answer, so an interrupted row goes
+ * straight back to the head of its channel's FIFO (duplication risk accepted)
+ * instead of parking in `failed`. `next_attempt_at` is cleared so it is
+ * immediately claimable on restart. Served by `idx_inbound_state_processed_at`.
+ */
+export const RECOVER_PROCESSING_GUARANTEED = `
+  UPDATE inbound_hl7_messages
+     SET state = 'queued',
+         processing_started_at = NULL,
+         next_attempt_at = NULL,
+         last_error = 'interrupted: process restart while processing',
+         error_code = '${QueueErrorCode.Interrupted}'
+   WHERE state = 'processing' AND guaranteed_delivery = 1
 `;
 
 // --- Retention sweep (cold, periodic / under size pressure) ---

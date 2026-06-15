@@ -12,7 +12,8 @@ import { ChannelStatsTracker } from './channel-stats-tracker';
 import type { DurableQueue } from './queue/durable-queue';
 import type { EnqueueResult, InboundRow } from './queue/types';
 import { AckOutcome, DuplicateBehavior, QueueErrorCode } from './queue/types';
-import { ChannelQueueWorker } from './queue/worker';
+import type { RetryPolicy } from './queue/worker';
+import { ChannelQueueWorker, DEFAULT_NORMAL_MODE_MAX_ATTEMPTS, DEFAULT_RETRY_POLICY } from './queue/worker';
 import { getCurrentStats, updateStat } from './stats';
 
 /**
@@ -58,6 +59,7 @@ export class AgentHl7Channel extends BaseChannel {
   private assignSeqNo: boolean = false;
   private lastSeqNo = -1;
   private duplicateBehavior: DuplicateBehavior = DuplicateBehavior.IDEMPOTENT;
+  private retryPolicy: RetryPolicy = DEFAULT_RETRY_POLICY;
   // The channel's own copy of the enhanced mode, parsed from the endpoint URL.
   // In durable mode this is intentionally NOT pushed onto the Hl7Connection (so
   // the connection's synchronous auto-ACK stays off and the agent can defer the
@@ -140,6 +142,7 @@ export class AgentHl7Channel extends BaseChannel {
       app: this.app,
       queue,
       log: this.log,
+      retryPolicy: this.retryPolicy,
       sendAck: (response) => this.sendToRemote(response),
     });
     this.worker.start();
@@ -315,6 +318,26 @@ export class AgentHl7Channel extends BaseChannel {
     // The legacy (non-durable) path keeps the passthrough, so the connection
     // auto-ACKs exactly as before.
     const queueOn = this.app.getDurableQueue() !== undefined;
+
+    // Per-channel Path-2 (queue → Bot) auto-retry policy: endpoint URL params
+    // override agent-wide channelAutoRetry* settings, field by field. The worker
+    // outlives config reloads, so push the new policy at it if it's already running.
+    const retrySettings = this.app.getChannelRetrySettings();
+    this.retryPolicy = resolveRetryPolicy(retrySettings, address.searchParams, this.log);
+    // autoRetry defaults to on, so the queue-off warning would otherwise fire for
+    // every legacy channel — only warn when retry behavior was explicitly asked for.
+    const retryExplicitlyConfigured =
+      address.searchParams.has('autoRetry') ||
+      address.searchParams.has('guaranteedDelivery') ||
+      retrySettings.enabled !== undefined ||
+      retrySettings.guaranteedDelivery !== undefined;
+    if (this.retryPolicy.enabled && !queueOn && retryExplicitlyConfigured) {
+      this.log.warn(
+        'autoRetry/guaranteedDelivery is configured but the durable queue is off; auto-retry has no effect without it'
+      );
+    }
+    this.worker?.setRetryPolicy(this.retryPolicy);
+
     const connectionEnhancedMode = queueOn ? undefined : enhancedMode;
 
     this.server.setEncoding(encoding);
@@ -329,6 +352,11 @@ export class AgentHl7Channel extends BaseChannel {
 
   getDuplicateBehavior(): DuplicateBehavior {
     return this.duplicateBehavior;
+  }
+
+  /** @returns The channel's resolved Path-2 auto-retry policy. */
+  getRetryPolicy(): RetryPolicy {
+    return this.retryPolicy;
   }
 
   /**
@@ -524,6 +552,10 @@ export class AgentHl7ChannelConnection {
           callbackId,
           seqNo,
           receivedAt,
+          // Snapshot the channel's guaranteed-delivery setting so recoverOnStartup
+          // (which runs before channel policies resolve) requeues vs. fails this
+          // row correctly if the agent restarts mid-dispatch.
+          guaranteedDelivery: this.channel.getRetryPolicy().guaranteedDelivery,
         },
         assigning
           ? {
@@ -932,6 +964,143 @@ export function parseDuplicateBehavior(rawValue: string | undefined, logger: ILo
   }
   logger.warn(`Invalid duplicateBehavior value '${rawValue}'; expected 'reject' or 'idempotent'. Using idempotent.`);
   return DuplicateBehavior.IDEMPOTENT;
+}
+
+/**
+ * Resolves the effective Path-2 (queue → Bot) auto-retry policy for a channel.
+ *
+ * Per-field precedence: endpoint URL query param (`autoRetry`,
+ * `guaranteedDelivery`, `autoRetryBaseDelayMs`, `autoRetryMaxDelayMs`,
+ * `autoRetryMaxAttempts`, `autoRetryBackoffMultiplier`) → agent-wide
+ * `channelAutoRetry*` / `channelGuaranteedDelivery` setting →
+ * {@link DEFAULT_RETRY_POLICY}. Invalid values warn and fall through to the
+ * next layer, mirroring the other channel URL params.
+ *
+ * The built-in default is **guaranteed delivery** (see DEFAULT_RETRY_POLICY for
+ * why) with unlimited attempts. Opting out (`guaranteedDelivery=false`) drops to
+ * normal mode, where maxAttempts falls back to
+ * {@link DEFAULT_NORMAL_MODE_MAX_ATTEMPTS} rather than the guaranteed default's 0.
+ *
+ * This resolves only *how aggressively* to retry; *which* failures are eligible
+ * is decided in the worker by classification (transient vs ambiguous — see
+ * RetryPolicy / handleFailure in worker.ts). In particular, normal mode never
+ * retries the ambiguous codes regardless of these knobs; only `guaranteedDelivery`
+ * opts into that (accepting duplicate-delivery risk).
+ *
+ * Cross-field rules:
+ * - `guaranteedDelivery` requires auto-retry: when autoRetry resolves to
+ *   false, guaranteedDelivery is forced off — with a warning only if it was set
+ *   explicitly (the default-on value is dropped silently).
+ * - `guaranteedDelivery` implies unlimited attempts (`maxAttempts = 0`). An
+ *   explicitly configured nonzero `autoRetryMaxAttempts` conflicts: we warn
+ *   and respect the explicit cap — delivery is then no longer guaranteed.
+ * @param agentDefaults - Agent-wide settings (undefined fields = not configured).
+ * @param params - The endpoint URL's query params.
+ * @param logger - Logger used to emit warnings on invalid values.
+ * @returns The resolved policy.
+ */
+export function resolveRetryPolicy(
+  agentDefaults: Partial<RetryPolicy>,
+  params: URLSearchParams,
+  logger: ILogger
+): RetryPolicy {
+  const enabled =
+    parseRetryBoolParam(params.get('autoRetry'), 'autoRetry', logger) ??
+    agentDefaults.enabled ??
+    DEFAULT_RETRY_POLICY.enabled;
+
+  // Track whether guaranteedDelivery was set explicitly (param or agent setting)
+  // vs. inherited from the built-in default — guaranteedDelivery defaults to ON,
+  // so the autoRetry=false conflict must only warn when the operator actually
+  // asked for it, not for every channel that simply turns auto-retry off.
+  const guaranteedExplicit =
+    parseRetryBoolParam(params.get('guaranteedDelivery'), 'guaranteedDelivery', logger) ??
+    agentDefaults.guaranteedDelivery;
+  let guaranteedDelivery = guaranteedExplicit ?? DEFAULT_RETRY_POLICY.guaranteedDelivery;
+  if (guaranteedDelivery && !enabled) {
+    if (guaranteedExplicit === true) {
+      logger.warn('guaranteedDelivery=true conflicts with autoRetry=false; ignoring guaranteedDelivery.');
+    }
+    guaranteedDelivery = false;
+  }
+
+  // "Explicit" = configured via param or agent setting, as opposed to the
+  // built-in default — only an explicit cap conflicts with guaranteedDelivery.
+  const explicitMaxAttempts =
+    parseRetryNumberParam(params.get('autoRetryMaxAttempts'), 'autoRetryMaxAttempts', 0, logger) ??
+    agentDefaults.maxAttempts;
+  // guaranteedDelivery → unlimited (0); normal mode falls back to the normal-mode
+  // cap, NOT DEFAULT_RETRY_POLICY.maxAttempts (which is 0 for the guaranteed default).
+  let maxAttempts = explicitMaxAttempts ?? (guaranteedDelivery ? 0 : DEFAULT_NORMAL_MODE_MAX_ATTEMPTS);
+  if (guaranteedDelivery && explicitMaxAttempts !== undefined && explicitMaxAttempts > 0) {
+    logger.warn(
+      `guaranteedDelivery retries indefinitely, but autoRetryMaxAttempts=${explicitMaxAttempts} was explicitly configured; respecting autoRetryMaxAttempts — delivery is no longer guaranteed once attempts are exhausted.`
+    );
+    maxAttempts = explicitMaxAttempts;
+  }
+
+  const policy: RetryPolicy = {
+    enabled,
+    guaranteedDelivery,
+    baseDelayMs:
+      parseRetryNumberParam(params.get('autoRetryBaseDelayMs'), 'autoRetryBaseDelayMs', 1, logger) ??
+      agentDefaults.baseDelayMs ??
+      DEFAULT_RETRY_POLICY.baseDelayMs,
+    maxDelayMs:
+      parseRetryNumberParam(params.get('autoRetryMaxDelayMs'), 'autoRetryMaxDelayMs', 1, logger) ??
+      agentDefaults.maxDelayMs ??
+      DEFAULT_RETRY_POLICY.maxDelayMs,
+    maxAttempts,
+    backoffMultiplier:
+      parseRetryNumberParam(params.get('autoRetryBackoffMultiplier'), 'autoRetryBackoffMultiplier', 1, logger) ??
+      agentDefaults.backoffMultiplier ??
+      DEFAULT_RETRY_POLICY.backoffMultiplier,
+  };
+  // The URL params are validated above, but agent-level settings arrive unchecked —
+  // clamp so misconfigured settings degrade to sane values instead of, e.g., a
+  // negative delay scheduling retries in the past.
+  policy.baseDelayMs = Math.max(1, policy.baseDelayMs);
+  policy.maxAttempts = Math.max(0, Math.floor(policy.maxAttempts));
+  policy.backoffMultiplier = Math.max(1, policy.backoffMultiplier);
+  if (policy.maxDelayMs < policy.baseDelayMs) {
+    logger.warn(
+      `autoRetryMaxDelayMs (${policy.maxDelayMs}) is less than autoRetryBaseDelayMs (${policy.baseDelayMs}); using autoRetryBaseDelayMs as the cap.`
+    );
+    policy.maxDelayMs = policy.baseDelayMs;
+  }
+  return policy;
+}
+
+function parseRetryBoolParam(rawValue: string | null, name: string, logger: ILogger): boolean | undefined {
+  if (rawValue === null) {
+    return undefined;
+  }
+  const normalized = rawValue.toLowerCase();
+  if (normalized === 'true') {
+    return true;
+  }
+  if (normalized === 'false') {
+    return false;
+  }
+  logger.warn(`Invalid ${name} value '${rawValue}'; expected 'true' or 'false'. Ignoring.`);
+  return undefined;
+}
+
+function parseRetryNumberParam(
+  rawValue: string | null,
+  name: string,
+  min: number,
+  logger: ILogger
+): number | undefined {
+  if (rawValue === null) {
+    return undefined;
+  }
+  const value = Number(rawValue);
+  if (!Number.isFinite(value) || value < min) {
+    logger.warn(`Invalid ${name} value '${rawValue}'; expected a number >= ${min}. Ignoring.`);
+    return undefined;
+  }
+  return value;
 }
 
 /**

@@ -243,11 +243,11 @@ the stored ACK (§8) and flips the row to `delivered`.
 
 | State | Set when | Set by | Terminal? |
 |---|---|---|---|
-| `queued` | row inserted, before WS send | `DurableQueue.enqueue` | no |
+| `queued` | row inserted, before WS send; OR a retryable failure was scheduled for auto-retry (`next_attempt_at` set, see §4.1) | `DurableQueue.enqueue`, `DurableQueue.scheduleRetry` | no |
 | `processing` | worker has claimed it and dispatched `agent:transmit:request` | `ChannelQueueWorker.claimNext` | no |
 | `processed` | server returned 2xx (the Bot accepted it). Says nothing about the source ACK — see `ack_outcome` | `ChannelQueueWorker.markProcessed` | yes |
-| `rejected` | server returned a permanent 4xx (other than 429) — the message itself was rejected; retrying can never help | `ChannelQueueWorker.markRejected` | yes (never retried) |
-| `failed` | transient/ambiguous Bot-leg failure: 5xx, 429, response timeout, dispatch error, or row found in `processing` on startup (interrupted) | `ChannelQueueWorker.markFailed` + `DurableQueue.recoverOnStartup` | yes (retry/review candidate) |
+| `rejected` | server returned a permanent 4xx (other than 429), or a definitive upstream HL7 reject (AR/CR) in guaranteed mode — the message itself was rejected; retrying can never help | `ChannelQueueWorker.markRejected` | yes (never retried) |
+| `failed` | transient/ambiguous Bot-leg failure: 5xx, 429, response timeout, dispatch error, or row found in `processing` on startup (interrupted). Default (guaranteed) mode retries all of these; normal mode retries only the transient codes and leaves the ambiguous ones here for review (see §4.1) | `ChannelQueueWorker.markFailed` + `DurableQueue.recoverOnStartup` | yes (retry/review candidate) |
 | `nacked` | the row was rejected at intake (DB error, duplicate-reject, malformed) before it ever queued — audit only | `DurableQueue.enqueueRejected` | yes |
 
 **Source-leg outcomes** (`ack_outcome`), exhaustively:
@@ -275,19 +275,48 @@ server response and sending the app-level ACK, the row is in `processing` on
 restart and goes to `failed` (`interrupted`); it preserves `server_response_body`
 and `server_status_code` so an operator can manually replay the ACK if needed.
 
-> **Note for the Path-2 retry layer (not yet built):** `failed` is not uniform —
-> it spans *transient* codes (`server-error`/5xx, `server-rate-limited`/429) and
-> *ambiguous* codes (`response-timeout`, `interrupted`, `worker-stopped`,
-> `dispatch-failed`). Only the **transient** codes are safe to auto-redispatch:
-> for them the request provably did not produce a result, so retrying can't
-> double-process. The **ambiguous** codes mean the server *may* have processed the
-> message and the result/response was lost — auto-redispatching risks duplicate
-> upstream processing. So a retry policy must gate on the error code, not on the
-> `failed` state alone: auto-retry transient codes; leave ambiguous ones for
-> operator review (or unblock them with server-side callback-keyed dedupe — see
-> the risk table in §16 — which would make redispatch idempotent and therefore
-> safe for the ambiguous codes too). The `QueueErrorCode` enum already records the
-> transient-vs-ambiguous classification for exactly this purpose.
+> **Why the retry layer gates on the error code, not the `failed` state (§4.1):**
+> `failed` is not uniform — it spans *transient* codes (`server-error`/5xx,
+> `server-rate-limited`/429) and *ambiguous* codes (`response-timeout`,
+> `interrupted`, `worker-stopped`, `dispatch-failed`). Only the **transient** codes
+> are safe to auto-redispatch: for them the request provably did not produce a
+> result, so retrying can't double-process. The **ambiguous** codes mean the server
+> *may* have processed the message and the result/response was lost —
+> auto-redispatching risks duplicate upstream processing. So the retry policy gates
+> on the error code, not on the `failed` state alone: auto-retry transient codes;
+> leave ambiguous ones for operator review (or unblock them with server-side
+> callback-keyed dedupe — see the risk table in §16 — which would make redispatch
+> idempotent and therefore safe for the ambiguous codes too). The `QueueErrorCode`
+> enum records the transient-vs-ambiguous classification for exactly this purpose,
+> and `RETRYABLE_ERROR_CODES` is the transient subset the worker keys off of.
+
+### 4.1 Auto-retry and guaranteed delivery
+
+Every post-commit failure is classified at the failure site with a `QueueErrorCode` (stored in `error_code` — never derived by parsing `last_error`). The retry policy keys off this code, **not** the `failed` state, because `failed` holds both transient and ambiguous codes.
+
+> **The default is guaranteed-delivery mode** (the right column below). This is a deliberate, historical choice: the Medplum server's agent WebSocket transmit handler (`packages/server/src/ws/agent.ts`) collapses **every** Bot-execution failure to HTTP `400` and does not disambiguate a permanent rejection from a transient/ephemeral one. With no reliable transient-vs-permanent signal from the server, the only safe default is to assume any error might be ephemeral and keep retrying — otherwise a genuinely retryable failure would be silently dropped, defeating the durable queue. The cost is possible duplicate delivery. Operators who need exactly-once should either opt out per channel (`guaranteedDelivery=false`, the left column) or **dedupe in their Bot** — e.g. record processed message control IDs (MSH-10) on a FHIR resource such as `MessageHeader` and skip a control ID that has already been handled. Once the server differentiates status codes (5xx/429 for transient, 4xx for permanent — the agent already classifies these, see `classifyStatusCode`), normal mode becomes a safe default again.
+
+| Code | Class | Normal mode | Guaranteed mode | Meaning |
+|---|---|---|---|---|
+| `server-error` | transient | retry | retry | server returned 5xx |
+| `server-rate-limited` | transient | retry | retry | server returned 429 |
+| `response-timeout` | ambiguous | terminal → `failed` | retry | timed out waiting for the server response; delivery unknown |
+| `interrupted` | ambiguous | terminal → `failed` | requeued at startup | row found in `processing` at startup |
+| `worker-stopped` | ambiguous | terminal → `failed` | retry | in-flight dispatch cancelled by worker shutdown |
+| `dispatch-failed` | ambiguous | terminal → `failed` | retry | dispatch failed for an unclassified reason |
+| `server-rejected` | permanent | terminal → `rejected` | retry | server returned non-429 4xx with no definitive HL7 ACK |
+| `upstream-error` | (guaranteed only) | n/a | retry | upstream answered MSA-1 of AE/CE (application/commit error) |
+| `upstream-rejected` | permanent | n/a | terminal → `rejected` | upstream answered MSA-1 of AR/CR — definitive reject |
+
+A failed *source ACK* (the Bot accepted the message but we couldn't return the ACK) is deliberately absent from this table: it is **not** a Bot-leg failure and never enters the retry path. It is recorded on the `ack_outcome` axis as `processed` + `undelivered` and recovers via a source retransmit (§8) — re-dispatching would double-process.
+
+**Normal mode** (`guaranteedDelivery=false`, opt-out): only the **transient** codes in `RETRYABLE_ERROR_CODES` retry — a retry can never cause duplicate delivery, because the server provably never accepted the message. The ambiguous codes stay in `failed` for operator review (never silently re-dispatched), and permanent codes land in `rejected`. Note that with today's 400-only server (above), normal mode treats nearly every Bot failure as a permanent `rejected` and its transient auto-retry is effectively dormant — which is exactly why it is *not* the default. This mode becomes the safe default once the server differentiates status codes.
+
+**Guaranteed-delivery mode** (`guaranteedDelivery`, **on by default** — see the note above): the channel keeps dispatching until upstream gives a definitive HL7 answer for the message — MSA-1 of AA/CA (→ `processed`) or AR/CR (→ `rejected`) — explicitly accepting duplicate-delivery risk on the way, **including for the ambiguous codes**. The worker parses MSA-1 from the server response body; AE/CE and all transport/HTTP failures retry. The channel's setting is snapshotted onto each row at intake (`guaranteed_delivery` column) so `recoverOnStartup` — which runs before channel policies are resolved — requeues interrupted guaranteed rows instead of failing them: the guarantee survives restarts. Requires `autoRetry`; `guaranteedDelivery` with `autoRetry=false` is forced off (warned only when set explicitly, since the default-on value is dropped silently). It implies `maxAttempts = 0` (unlimited); an explicitly configured nonzero `autoRetryMaxAttempts` conflicts — we warn and respect the cap, at which point delivery is no longer strictly guaranteed.
+
+On a retry decision, `ChannelQueueWorker.handleFailure` calls `DurableQueue.scheduleRetry`: the row returns to `queued` with `next_attempt_at = now + min(maxDelayMs, baseDelayMs * multiplier^(attempt-1))`. Otherwise the row lands on its terminal state by classification — `rejected` for permanent codes, `failed` for everything else — with `error_code` recorded either way.
+
+Retries are **head-of-line blocking**: `claimNext` still selects the lowest-id `queued` row but returns nothing while that head row's `next_attempt_at` is in the future, so younger rows cannot skip ahead — preserving the per-channel FIFO guarantee (§1.1). A poison message blocks its channel only until `maxAttempts` exhausts (indefinitely in guaranteed mode — that is the contract). `attempt_count` keeps its meaning ("times the message could have reached the server"); `scheduleRetry` does not touch it because `claimNext` already counted the attempt.
 
 ---
 
@@ -408,12 +437,26 @@ Existing `Agent.setting[]` array continues to be the project-settings carrier. N
 | `queueRetentionMaxMb` | `valueInteger` | `512` | Soft cap on DB size. When exceeded, sweeper deletes oldest fully-done `processed` first, then oldest floor-protected rows — `rejected`/`failed`/`nacked` and `processed`+`undelivered` (with safeguard: minimum errored-floor retention regardless of size cap). |
 | `queueErroredRetentionDays` | `valueInteger` | `90` | Floor for `rejected`/`failed`/`nacked` and `processed`+`undelivered` retention. |
 | `queueSweepIntervalSecs` | `valueInteger` | `3600` | How often the retention sweeper runs. |
+| `channelAutoRetry` | `valueBoolean` | `true` | Agent-wide default for auto-retry of retryable dispatch failures (§4.1). On by default; set `false` to opt out. |
+| `channelGuaranteedDelivery` | `valueBoolean` | `true` | Agent-wide default for guaranteed-delivery mode (§4.1). On by default while the server returns 400 for every failure (see §4.1); set `false` to opt into normal mode and dedupe in your Bot. Requires auto-retry. |
+| `channelAutoRetryBaseDelayMs` | `valueInteger` | `1000` | Delay before the first retry. |
+| `channelAutoRetryMaxDelayMs` | `valueInteger` | `60000` | Cap on the computed backoff delay. |
+| `channelAutoRetryMaxAttempts` | `valueInteger` | `0` when guaranteed (the default); `10` in normal mode | Total dispatch attempts before a retryable failure becomes terminal; `0` = retry indefinitely. |
+| `channelAutoRetryBackoffMultiplier` | `valueDecimal` | `2` | Exponential base; `1` = fixed-interval retry. |
 
 Per-channel URL query parameters (parsed in `configureHl7ServerAndConnections`, like existing `enhanced`, `encoding`, etc.):
 
 | Param | Values | Default | Meaning |
 |---|---|---|---|
 | `duplicateBehavior` | `reject` \| `idempotent` | `idempotent` | What to do when a row with the same `(channel, MSH.10)` is still in `queued` or `processing`. `reject` sends `CR` (enhanced) / `AR` (aaMode) and inserts a `nacked` row; `idempotent` returns the prior stored ACK (or a synthetic AA) and does not re-insert. |
+| `autoRetry` | `true` \| `false` | agent setting | Per-channel override of `channelAutoRetry`. Auto-retry requires the durable queue; configuring it explicitly with the queue off logs a warning and has no effect. |
+| `guaranteedDelivery` | `true` \| `false` | agent setting (default `true`) | Per-channel override of `channelGuaranteedDelivery` (§4.1). Conflicts: `autoRetry=false` wins (guaranteedDelivery forced off — warned only if it was set explicitly, since the default-on value is dropped silently); explicit nonzero `autoRetryMaxAttempts` wins over the implied unlimited attempts (warn, respect the cap). |
+| `autoRetryBaseDelayMs` | number ≥ 1 | agent setting | Per-channel override of `channelAutoRetryBaseDelayMs`. |
+| `autoRetryMaxDelayMs` | number ≥ 1 | agent setting | Per-channel override of `channelAutoRetryMaxDelayMs`. |
+| `autoRetryMaxAttempts` | number ≥ 0 | agent setting | Per-channel override of `channelAutoRetryMaxAttempts`; `0` = retry indefinitely. |
+| `autoRetryBackoffMultiplier` | number ≥ 1 | agent setting | Per-channel override of `channelAutoRetryBackoffMultiplier`. |
+
+Auto-retry resolution is per-field: endpoint URL param → agent `channelAutoRetry*` setting → built-in default (see `resolveRetryPolicy` in `hl7.ts`). Invalid values warn and fall through to the next layer.
 
 `Agent.setting` is the established pattern (see memory `[[feedback_project_settings_pattern]]`).
 
@@ -757,7 +800,7 @@ Backward compatibility:
 | Synchronous SQLite on main thread → tail latency under load | Bench enqueue p99 in soak test. If unacceptable, move queue to a Worker Thread with a `MessagePort` interface (designed-in by keeping `DurableQueue` behind a narrow interface). |
 | Disk fills with `rejected`/`failed`/`undelivered` rows | Hard floor on errored retention + alert log when DB > 80% of `queueRetentionMaxMb`. |
 | Source retries (same MSH.10) after legitimate prior success | `duplicateBehavior=idempotent` (default) replays prior ACK; no double-forwarding. Also recovers a `processed`+`undelivered` row — the replay lands the missed ACK and flips it to `delivered`. |
-| Ambiguous delivery (request sent, connection dropped before response) | Not retried automatically — row goes to `failed` for operator review, same stance as `recoverOnStartup`. Only provably-unsent requests are requeued on disconnect. Future: callback-keyed dedupe in server would allow safe auto-retry. |
+| Ambiguous delivery (request sent, connection dropped before response) | **Guaranteed-delivery mode (the default, §4.1):** retried, duplication risk explicitly accepted — the at-least-once contract while the server can't disambiguate errors; dedupe in the Bot (e.g. MSH-10 on a `MessageHeader`) for exactly-once. **Normal mode (opt-out):** not retried automatically — the row goes to `failed` for operator review (same stance as `recoverOnStartup`), because the server may already have processed it and re-dispatch would double-process. Only provably-unsent requests are requeued on disconnect. Future: callback-keyed dedupe in the server would make ambiguous auto-retry safe everywhere and normal mode the safe default. |
 | DB corruption | WAL + `PRAGMA synchronous=NORMAL` is durable across our crash. For HW power-loss, operators can set `synchronous=FULL` via the `queueSqliteSyncMode` setting (added if requested) at a throughput cost. |
 | Loss of `rejected`/`failed` rows surfaced to nobody | Stats endpoint reports `countsByState`; documented in operator runbook. Future: emit an `agent:error` WS message when a row first transitions to `rejected`/`failed`. |
 

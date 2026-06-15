@@ -247,6 +247,7 @@ describe('AgentHl7Channel enhanced mode wiring', () => {
       addToWebSocketQueue: vi.fn(),
       agentId: 'test-agent',
       getDurableQueue: vi.fn().mockReturnValue(durableQueueOn ? {} : undefined),
+      getChannelRetrySettings: vi.fn().mockReturnValue({}),
     } as unknown as App;
 
     const definition = { name: 'test-channel' } as AgentChannel;

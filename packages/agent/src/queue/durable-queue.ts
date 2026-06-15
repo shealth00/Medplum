@@ -11,6 +11,7 @@ import {
   FIND_SEEN_BY_CONTROL_ID,
   LIST_QUEUED_IDS_FOR_CHANNEL,
   RECOVER_PROCESSING,
+  RECOVER_PROCESSING_GUARANTEED,
 } from './queries';
 import { runMigrations } from './schema';
 import type {
@@ -77,8 +78,10 @@ export class DurableQueue {
   private readonly markProcessedStmt: StatementSync;
   private readonly markBotFailedStmt: StatementSync;
   private readonly setAckOutcomeStmt: StatementSync;
+  private readonly scheduleRetryStmt: StatementSync;
   private readonly requeueStmt: StatementSync;
   private readonly recoverProcessingStmt: StatementSync;
+  private readonly recoverProcessingGuaranteedStmt: StatementSync;
   private readonly listQueuedIdsForChannelStmt: StatementSync;
   private readonly countByStateStmt: StatementSync;
   private readonly channelDepthStmt: StatementSync;
@@ -115,9 +118,9 @@ export class DurableQueue {
       INSERT INTO inbound_hl7_messages (
         channel_name, remote, msg_control_id, msg_type, original_message, finalized_message, encoding,
         enhanced_mode, state, attempt_count, callback_id,
-        seq_no, received_at
+        seq_no, received_at, guaranteed_delivery
       ) VALUES (
-        ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?
+        ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?
       )
     `);
 
@@ -155,7 +158,10 @@ export class DurableQueue {
     // FIFO claim: take the lowest-id queued row for this channel, flip it to
     // processing in the same statement so concurrent workers can't double-claim.
     // node:sqlite is synchronous and the agent is single-process, so RETURNING is
-    // enough — no advisory locking needed.
+    // enough — no advisory locking needed. The retry-backoff predicate lives on
+    // the OUTER update (see CLAIM_NEXT) so a head row waiting out its backoff
+    // blocks the channel rather than letting younger rows skip ahead — that
+    // head-of-line blocking is what preserves per-channel FIFO across retries.
     this.claimNextStmt = this.db.prepare(CLAIM_NEXT);
 
     this.findByCallbackStmt = this.db.prepare(FIND_BY_CALLBACK);
@@ -203,6 +209,22 @@ export class DurableQueue {
        WHERE id = ?
     `);
 
+    // Auto-retry transition: processing → queued with a future next_attempt_at.
+    // The row keeps its id, so it stays at the head of its channel's FIFO; the
+    // claim statement won't hand it out again until the backoff elapses. Note
+    // the row goes back to `queued`, NOT to a terminal `failed`/`rejected` — a
+    // scheduled retry is still in flight. attempt_count is NOT touched here —
+    // claimNext already counted the attempt.
+    this.scheduleRetryStmt = this.db.prepare(`
+      UPDATE inbound_hl7_messages
+         SET state = 'queued',
+             processing_started_at = NULL,
+             last_error = ?,
+             error_code = ?,
+             next_attempt_at = ?
+       WHERE id = ? AND state = 'processing'
+    `);
+
     // Undo of claimNext for a dispatch that provably never left the process
     // (the transmit request was still sitting in the in-memory WS queue when
     // the connection dropped). The attempt_count decrement keeps the counter
@@ -218,8 +240,16 @@ export class DurableQueue {
     // Interrupted mid-flight: ambiguous (the server may or may not have processed
     // it), so it lands in `failed` for operator review — never `rejected`. The
     // source leg's ack_outcome is left as-is (`pending`): we genuinely don't know
-    // whether an ACK was owed.
+    // whether an ACK was owed. Non-guaranteed channels stop here: `interrupted`
+    // is an ambiguous code, so it is review-only, never silently auto-retried.
     this.recoverProcessingStmt = this.db.prepare(RECOVER_PROCESSING);
+
+    // Guaranteed-delivery counterpart of the recovery sweep: the operator asked
+    // us to keep trying until upstream gives a definitive answer, so an
+    // interrupted row goes straight back to the head of its channel's FIFO
+    // (duplication risk accepted) instead of parking in `failed`. next_attempt_at
+    // is cleared so it is immediately claimable on restart.
+    this.recoverProcessingGuaranteedStmt = this.db.prepare(RECOVER_PROCESSING_GUARANTEED);
 
     this.listQueuedIdsForChannelStmt = this.db.prepare(LIST_QUEUED_IDS_FOR_CHANNEL);
 
@@ -420,7 +450,8 @@ export class DurableQueue {
           input.enhancedMode,
           input.callbackId,
           seqNo,
-          input.receivedAt
+          input.receivedAt,
+          input.guaranteedDelivery ? 1 : 0
         );
         return Number(info.lastInsertRowid);
       };
@@ -497,7 +528,9 @@ export class DurableQueue {
    * @returns The claimed row, or `null` if the channel queue is empty.
    */
   claimNext(channelName: string, now: number = Date.now()): InboundRow | null {
-    const raw = this.claimNextStmt.get(now, channelName) as Record<string, SQLInputValue> | undefined;
+    // Bind `now` twice: once for processing_started_at, once for the
+    // next_attempt_at backoff predicate on the outer update.
+    const raw = this.claimNextStmt.get(now, channelName, now) as Record<string, SQLInputValue> | undefined;
     if (raw) {
       this.walDirty = true;
     }
@@ -567,9 +600,11 @@ export class DurableQueue {
   /**
    * Terminal-for-now Bot-leg transition: a **transient/ambiguous** failure
    * (5xx, 429, response timeout, dispatch error, interrupted). The retry/
-   * operator-review candidate — distinct from a `rejected` message so a future
-   * retry policy can re-dispatch `failed` rows without ever touching `rejected`
-   * ones (or `processed` + `undelivered` ones, whose Bot leg already succeeded).
+   * operator-review candidate — distinct from a `rejected` message so the retry
+   * policy can re-dispatch `failed` rows (via {@link scheduleRetry}) without ever
+   * touching `rejected` ones (or `processed` + `undelivered` ones, whose Bot leg
+   * already succeeded). Used only for failures the policy is NOT retrying — a
+   * retry routes through {@link scheduleRetry} instead, keeping the row `queued`.
    * @param id - Row primary key.
    * @param error - Human-readable error string, written to `last_error`.
    * @param errorCode - Machine-readable classification, written to `error_code`.
@@ -594,6 +629,32 @@ export class DurableQueue {
   }
 
   /**
+   * Auto-retry transition: returns a `processing` row to `queued`, scheduled to
+   * become claimable at `nextAttemptAt`. Because the row keeps its id and claims
+   * are ordered by id, it sits at the head of its channel's FIFO and blocks
+   * younger rows until it either succeeds or exhausts its attempts — preserving
+   * per-channel ordering across retries.
+   *
+   * Distinct from {@link markFailed}: a retry stays `queued` (still in flight),
+   * whereas `markFailed` is the terminal landing for a failure the policy is not
+   * retrying. The worker decides which to call by gating the row's
+   * {@link QueueErrorCode} against the retry policy (see worker.ts).
+   * @param id - Row primary key.
+   * @param error - Human-readable error string, written to `last_error`.
+   * @param errorCode - Machine-readable classification, written to `error_code`.
+   * @param nextAttemptAt - Earliest timestamp (ms) at which the row may be claimed again.
+   * @returns True if the row was rescheduled; false if it was not in `processing`.
+   */
+  scheduleRetry(id: number, error: string, errorCode: QueueErrorCode, nextAttemptAt: number): boolean {
+    const info = this.scheduleRetryStmt.run(error, errorCode, nextAttemptAt, id);
+    if (Number(info.changes) > 0) {
+      this.walDirty = true;
+      return true;
+    }
+    return false;
+  }
+
+  /**
    * Returns a `processing` row to `queued` — used when the WS connection drops
    * before the in-flight transmit request was ever written to the socket, so
    * retrying on reconnect carries no duplicate-delivery risk. Because the row
@@ -612,18 +673,24 @@ export class DurableQueue {
   }
 
   /**
-   * Promotes every `processing` row to `failed` (error code `interrupted`). Runs
-   * once at startup so that rows interrupted mid-dispatch surface for operator
-   * review instead of being silently retried (§10).
+   * Startup sweep over rows interrupted mid-dispatch (still in `processing`).
+   *
+   * Non-guaranteed rows are promoted to `failed` with error code `interrupted`
+   * so they surface for operator review instead of being silently retried (§10)
+   * — `interrupted` is an ambiguous code (delivery unknown) and those channels
+   * haven't accepted duplication risk. Guaranteed-delivery rows are returned to
+   * `queued` so the channel keeps trying until upstream gives a definitive
+   * answer (§4.1).
    * @param now - Override for `errored_at` (for tests).
-   * @returns The number of rows promoted.
+   * @returns Counts of rows promoted to `failed` and requeued, respectively.
    */
-  recoverOnStartup(now: number = Date.now()): number {
-    const info = this.recoverProcessingStmt.run(now);
-    if (Number(info.changes) > 0) {
+  recoverOnStartup(now: number = Date.now()): { failed: number; requeued: number } {
+    const failed = Number(this.recoverProcessingStmt.run(now).changes);
+    const requeued = Number(this.recoverProcessingGuaranteedStmt.run().changes);
+    if (failed > 0 || requeued > 0) {
       this.walDirty = true;
     }
-    return Number(info.changes);
+    return { failed, requeued };
   }
 
   /**
@@ -805,6 +872,7 @@ function rowFromSql(raw: Record<string, SQLInputValue>): InboundRow {
     enhancedMode: (raw.enhanced_mode as 'standard' | 'aaMode' | null) ?? null,
     state: raw.state as MessageState,
     attemptCount: raw.attempt_count as number,
+    guaranteedDelivery: (raw.guaranteed_delivery as number) === 1,
     callbackId: raw.callback_id as string,
     serverResponseBody:
       raw.server_response_body === null || raw.server_response_body === undefined
@@ -814,6 +882,7 @@ function rowFromSql(raw: Record<string, SQLInputValue>): InboundRow {
     ackOutcome: (raw.ack_outcome as AckOutcome | null) ?? AckOutcomeValues.PENDING,
     lastError: (raw.last_error as string | null) ?? null,
     errorCode: (raw.error_code as QueueErrorCode | null) ?? null,
+    nextAttemptAt: (raw.next_attempt_at as number | null) ?? null,
     seqNo: (raw.seq_no as number | null) ?? null,
     receivedAt: raw.received_at as number,
     processingStartedAt: (raw.processing_started_at as number | null) ?? null,

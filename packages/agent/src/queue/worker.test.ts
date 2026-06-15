@@ -11,7 +11,8 @@ import { createMockLogger } from '../test-utils';
 import { DurableQueue } from './durable-queue';
 import type { InboundRow } from './types';
 import { AckOutcome, MessageState, QueueErrorCode } from './types';
-import { ChannelQueueWorker } from './worker';
+import type { RetryPolicy } from './worker';
+import { ChannelQueueWorker, computeRetryDelayMs, DEFAULT_RETRY_POLICY } from './worker';
 
 /**
  * Stub App used by worker tests. Only the surface the worker touches is implemented;
@@ -140,7 +141,7 @@ describe('ChannelQueueWorker', () => {
     await worker.stop();
   });
 
-  test('server 5xx marks the row failed (transient) and proceeds to the next', async () => {
+  test('server 5xx with auto-retry opted out marks the row failed (transient) and proceeds to the next', async () => {
     const r1 = enqueueOne(queue, 'E1');
     const r2 = enqueueOne(queue, 'E2');
     const { app } = makeStubApp();
@@ -152,6 +153,8 @@ describe('ChannelQueueWorker', () => {
       log: createMockLogger(),
       sendAck: () => true,
       idlePollMs: 10,
+      // Auto-retry defaults to ON; this test covers the explicit opt-out path.
+      retryPolicy: { ...DEFAULT_RETRY_POLICY, enabled: false },
     });
     worker.start();
 
@@ -171,7 +174,7 @@ describe('ChannelQueueWorker', () => {
     await worker.stop();
   });
 
-  test('server 4xx marks the row rejected (permanent) and proceeds to the next', async () => {
+  test('server 4xx marks the row rejected (permanent), 429 is the transient exception', async () => {
     const r1 = enqueueOne(queue, 'RJ1');
     const r2 = enqueueOne(queue, 'RJ2');
     const { app } = makeStubApp();
@@ -183,6 +186,9 @@ describe('ChannelQueueWorker', () => {
       log: createMockLogger(),
       sendAck: () => true,
       idlePollMs: 10,
+      // Auto-retry off so we observe the terminal classification directly: a
+      // transient 429 would otherwise be re-queued for retry, not left `failed`.
+      retryPolicy: { ...DEFAULT_RETRY_POLICY, enabled: false },
     });
     worker.start();
 
@@ -283,9 +289,13 @@ describe('ChannelQueueWorker', () => {
     await worker.stop();
   });
 
-  test('response timeout marks the row failed', async () => {
+  test('under the default (guaranteed) policy, a response timeout is retried, not failed', async () => {
     const r = enqueueOne(queue, 'TIMEOUT');
     const { app } = makeStubApp();
+    // No retryPolicy → DEFAULT_RETRY_POLICY, which is guaranteedDelivery. An
+    // ambiguous response timeout is retried (returned to `queued`) rather than
+    // left `failed` — the at-least-once default. (Normal-mode opt-out, which DOES
+    // land such a timeout in `failed` for review, is covered separately below.)
     const worker = new ChannelQueueWorker({
       channelName: 'ch1',
       app,
@@ -296,9 +306,11 @@ describe('ChannelQueueWorker', () => {
       idlePollMs: 10,
     });
     worker.start();
-    await waitFor(() => queue.getById(r.id)?.state === MessageState.FAILED, 2000);
-    expect(queue.getById(r.id)?.lastError).toContain('Timed out');
-    expect(queue.getById(r.id)?.errorCode).toBe(QueueErrorCode.ResponseTimeout);
+    await waitFor(() => queue.getById(r.id)?.state === MessageState.QUEUED, 2000);
+    const scheduled = queue.getById(r.id);
+    expect(scheduled?.lastError).toContain('Timed out');
+    expect(scheduled?.errorCode).toBe(QueueErrorCode.ResponseTimeout);
+    expect(scheduled?.nextAttemptAt).toBeGreaterThan(0);
     await worker.stop();
   });
 
@@ -314,6 +326,9 @@ describe('ChannelQueueWorker', () => {
       sendAck,
       responseTimeoutMs: 50,
       idlePollMs: 10,
+      // Opt out of auto-retry so the ambiguous response timeout lands in `failed`
+      // for review — the precondition this late-ACK settlement exercises.
+      retryPolicy: { ...DEFAULT_RETRY_POLICY, enabled: false },
     });
     worker.start();
     await waitFor(() => queue.getById(r.id)?.state === MessageState.FAILED, 2000);
@@ -343,6 +358,9 @@ describe('ChannelQueueWorker', () => {
       sendAck: () => true,
       responseTimeoutMs: 50,
       idlePollMs: 10,
+      // Opt out of auto-retry so the ambiguous response timeout lands in `failed`
+      // for review — the precondition this late-ACK settlement exercises.
+      retryPolicy: { ...DEFAULT_RETRY_POLICY, enabled: false },
     });
     worker.start();
     await waitFor(() => queue.getById(r.id)?.state === MessageState.FAILED, 2000);
@@ -508,6 +526,11 @@ describe('ChannelQueueWorker', () => {
       sendAck: () => true,
       responseTimeoutMs: 50,
       idlePollMs: 10,
+      // Normal mode isolates the disconnect semantics under test: the worker must
+      // not requeue an already-sent request, and the ambiguous timeout then lands
+      // terminally in `failed`. (Under the guaranteed default that timeout would
+      // be retried instead — covered by the guaranteed-delivery tests.)
+      retryPolicy: { ...DEFAULT_RETRY_POLICY, guaranteedDelivery: false },
     });
     worker.start();
     await waitFor(() => worker.hasInFlight());
@@ -536,6 +559,312 @@ describe('ChannelQueueWorker', () => {
       sendAck: () => true,
     });
     expect(() => worker.onWebSocketDisconnect()).not.toThrow();
+  });
+
+  describe('auto-retry', () => {
+    // Multiplier 1 keeps every backoff at baseDelayMs so test timing stays flat.
+    const fastRetryPolicy: RetryPolicy = {
+      enabled: true,
+      guaranteedDelivery: false,
+      baseDelayMs: 20,
+      maxDelayMs: 100,
+      maxAttempts: 3,
+      backoffMultiplier: 1,
+    };
+
+    function makeWorker(app: App, sendAck: () => boolean, policy?: Partial<RetryPolicy>): ChannelQueueWorker {
+      return new ChannelQueueWorker({
+        channelName: 'ch1',
+        app,
+        queue,
+        log: createMockLogger(),
+        sendAck,
+        responseTimeoutMs: 5000,
+        idlePollMs: 10,
+        retryPolicy: { ...fastRetryPolicy, ...policy },
+      });
+    }
+
+    test('server 5xx schedules a retry and the row succeeds on the next attempt', async () => {
+      const r = enqueueOne(queue, 'RETRY1');
+      const { app } = makeStubApp();
+      const worker = makeWorker(app, () => true);
+      worker.start();
+
+      await waitFor(() => worker.hasInFlight());
+      const before = Date.now();
+      worker.onServerResponse(makeResponse(r.callbackId, 503, 'service down'));
+
+      // The row returns to queued (not errored) with retry metadata.
+      await waitFor(() => queue.getById(r.id)?.state === MessageState.QUEUED);
+      const scheduled = queue.getById(r.id);
+      expect(scheduled?.errorCode).toBe(QueueErrorCode.ServerError);
+      expect(scheduled?.lastError).toContain('503');
+      expect(scheduled?.nextAttemptAt).toBeGreaterThanOrEqual(before + fastRetryPolicy.baseDelayMs);
+
+      // After the backoff, the worker re-claims the same row; succeed it.
+      await waitFor(() => worker.hasInFlight(), 2000);
+      worker.onServerResponse(makeResponse(r.callbackId, 200));
+      await waitFor(() => queue.getById(r.id)?.state === MessageState.PROCESSED);
+      expect(queue.getById(r.id)?.attemptCount).toBe(2);
+      await worker.stop();
+    });
+
+    test('429 is retryable; other 4xx is terminal with server-rejected', async () => {
+      const r429 = enqueueOne(queue, 'RL1');
+      const r400 = enqueueOne(queue, 'BAD1');
+      const { app } = makeStubApp();
+      const worker = makeWorker(app, () => true);
+      worker.start();
+
+      await waitFor(() => worker.hasInFlight() && lastCallback(worker) === r429.callbackId);
+      worker.onServerResponse(makeResponse(r429.callbackId, 429, 'slow down'));
+      await waitFor(() => queue.getById(r429.id)?.state === MessageState.QUEUED);
+      expect(queue.getById(r429.id)?.errorCode).toBe(QueueErrorCode.ServerRateLimited);
+
+      // The retrying row blocks the channel head-of-line; satisfy it first.
+      await waitFor(() => worker.hasInFlight() && lastCallback(worker) === r429.callbackId, 2000);
+      worker.onServerResponse(makeResponse(r429.callbackId, 200));
+      await waitFor(() => queue.getById(r429.id)?.state === MessageState.PROCESSED);
+
+      // A non-429 4xx never retries, even with the policy enabled — it's a
+      // permanent reject (`rejected`), not the retry/review `failed` bucket.
+      await waitFor(() => worker.hasInFlight() && lastCallback(worker) === r400.callbackId, 2000);
+      worker.onServerResponse(makeResponse(r400.callbackId, 400, 'bad message'));
+      await waitFor(() => queue.getById(r400.id)?.state === MessageState.REJECTED);
+      expect(queue.getById(r400.id)?.errorCode).toBe(QueueErrorCode.ServerRejected);
+      await worker.stop();
+    });
+
+    test('a retryable failure becomes terminal once maxAttempts is exhausted', async () => {
+      const r = enqueueOne(queue, 'EXHAUST1');
+      const { app } = makeStubApp();
+      const worker = makeWorker(app, () => true, { maxAttempts: 2 });
+      worker.start();
+
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        await waitFor(() => worker.hasInFlight(), 2000);
+        worker.onServerResponse(makeResponse(r.callbackId, 503, 'still down'));
+        await waitFor(() => queue.getById(r.id)?.state !== MessageState.PROCESSING);
+      }
+
+      const final = queue.getById(r.id);
+      // ServerError is transient, not permanent — exhausted retries land in `failed`
+      // (the review bucket), never `rejected`.
+      expect(final?.state).toBe(MessageState.FAILED);
+      expect(final?.attemptCount).toBe(2);
+      expect(final?.errorCode).toBe(QueueErrorCode.ServerError);
+      expect(final?.lastError).toContain('2 attempts exhausted');
+      await worker.stop();
+    });
+
+    test('an ambiguous response timeout is NOT retried in normal mode — left failed for review', async () => {
+      const r = enqueueOne(queue, 'AMBIG1');
+      const { app } = makeStubApp();
+      const worker = new ChannelQueueWorker({
+        channelName: 'ch1',
+        app,
+        queue,
+        log: createMockLogger(),
+        sendAck: () => true,
+        responseTimeoutMs: 50,
+        idlePollMs: 10,
+        retryPolicy: fastRetryPolicy,
+      });
+      worker.start();
+      // The timeout is an ambiguous failure: the server may have processed the
+      // message, so even with auto-retry enabled it must NOT be re-dispatched —
+      // it lands in `failed` for an operator to decide. This is the core of the
+      // transient-vs-ambiguous gating.
+      await waitFor(() => queue.getById(r.id)?.state === MessageState.FAILED, 2000);
+      expect(queue.getById(r.id)?.errorCode).toBe(QueueErrorCode.ResponseTimeout);
+      expect(queue.getById(r.id)?.attemptCount).toBe(1);
+      await worker.stop();
+    });
+
+    describe('guaranteed delivery', () => {
+      const guaranteedPolicy: RetryPolicy = { ...fastRetryPolicy, guaranteedDelivery: true, maxAttempts: 0 };
+
+      function makeAckBody(ackCode: string, controlId: string = 'X1'): string {
+        return `MSH|^~\\&|MEDPLUM|MEDPLUM|TEST|TEST|20240101000000||ACK|${controlId}|P|2.5.1\rMSA|${ackCode}|${controlId}`;
+      }
+
+      test('response timeout is retried until upstream answers', async () => {
+        const r = enqueueOne(queue, 'GD-TIMEOUT');
+        const { app } = makeStubApp();
+        const worker = new ChannelQueueWorker({
+          channelName: 'ch1',
+          app,
+          queue,
+          log: createMockLogger(),
+          sendAck: () => true,
+          responseTimeoutMs: 50,
+          idlePollMs: 10,
+          retryPolicy: guaranteedPolicy,
+        });
+        worker.start();
+
+        // The first dispatch times out — ambiguous, but guaranteed mode retries it.
+        await waitFor(() => queue.getById(r.id)?.errorCode === QueueErrorCode.ResponseTimeout, 2000);
+        expect(queue.getById(r.id)?.state).toBe(MessageState.QUEUED);
+
+        // Answer the next dispatch definitively.
+        await waitFor(() => worker.hasInFlight(), 2000);
+        worker.onServerResponse(makeResponse(r.callbackId, 200, makeAckBody('AA')));
+        await waitFor(() => queue.getById(r.id)?.state === MessageState.PROCESSED);
+        await worker.stop();
+      });
+
+      test('HTTP 4xx without a definitive ACK is retried', async () => {
+        const r = enqueueOne(queue, 'GD-400');
+        const { app } = makeStubApp();
+        const worker = makeWorker(app, () => true, { guaranteedDelivery: true, maxAttempts: 0 });
+        worker.start();
+
+        await waitFor(() => worker.hasInFlight());
+        worker.onServerResponse(makeResponse(r.callbackId, 400, 'not an hl7 ack'));
+        await waitFor(() => queue.getById(r.id)?.state === MessageState.QUEUED);
+        expect(queue.getById(r.id)?.errorCode).toBe(QueueErrorCode.ServerRejected);
+
+        await waitFor(() => worker.hasInFlight(), 2000);
+        worker.onServerResponse(makeResponse(r.callbackId, 200, makeAckBody('AA')));
+        await waitFor(() => queue.getById(r.id)?.state === MessageState.PROCESSED);
+        expect(queue.getById(r.id)?.attemptCount).toBe(2);
+        await worker.stop();
+      });
+
+      test.each(['AR', 'CR'])('upstream %s is a definitive reject — terminal, no retry', async (ackCode) => {
+        const r = enqueueOne(queue, `GD-${ackCode}`);
+        const { app } = makeStubApp();
+        const worker = makeWorker(app, () => true, { guaranteedDelivery: true, maxAttempts: 0 });
+        worker.start();
+
+        await waitFor(() => worker.hasInFlight());
+        worker.onServerResponse(makeResponse(r.callbackId, 400, makeAckBody(ackCode)));
+        // A definitive upstream reject is permanent → `rejected`, never retried.
+        await waitFor(() => queue.getById(r.id)?.state === MessageState.REJECTED);
+        expect(queue.getById(r.id)?.errorCode).toBe(QueueErrorCode.UpstreamRejected);
+        expect(queue.getById(r.id)?.attemptCount).toBe(1);
+        await worker.stop();
+      });
+
+      test('upstream AE retries until a definitive AA arrives', async () => {
+        const r = enqueueOne(queue, 'GD-AE');
+        const { app } = makeStubApp();
+        const worker = makeWorker(app, () => true, { guaranteedDelivery: true, maxAttempts: 0 });
+        worker.start();
+
+        await waitFor(() => worker.hasInFlight());
+        worker.onServerResponse(makeResponse(r.callbackId, 200, makeAckBody('AE')));
+        await waitFor(() => queue.getById(r.id)?.state === MessageState.QUEUED);
+        expect(queue.getById(r.id)?.errorCode).toBe(QueueErrorCode.UpstreamError);
+
+        await waitFor(() => worker.hasInFlight(), 2000);
+        worker.onServerResponse(makeResponse(r.callbackId, 200, makeAckBody('AA')));
+        await waitFor(() => queue.getById(r.id)?.state === MessageState.PROCESSED);
+        await worker.stop();
+      });
+
+      test('source ACK failure is processed+undelivered, never re-dispatched — even under guaranteed delivery', async () => {
+        // Guaranteed delivery retries Bot-leg failures, but a failed SOURCE ACK is
+        // not a Bot-leg failure: upstream already accepted the message (AA). The
+        // row settles `processed` + `undelivered` and is never re-dispatched (that
+        // would double-process); it recovers via a source retransmit (Path-1).
+        const r = enqueueOne(queue, 'GD-ACKFAIL');
+        const { app } = makeStubApp();
+        const worker = makeWorker(app, () => false, { guaranteedDelivery: true, maxAttempts: 0 });
+        worker.start();
+
+        await waitFor(() => worker.hasInFlight());
+        worker.onServerResponse(makeResponse(r.callbackId, 200, makeAckBody('AA')));
+        await waitFor(() => queue.getById(r.id)?.state === MessageState.PROCESSED);
+        expect(queue.getById(r.id)?.ackOutcome).toBe(AckOutcome.UNDELIVERED);
+        expect(queue.getById(r.id)?.errorCode).toBeNull();
+        expect(queue.getById(r.id)?.attemptCount).toBe(1);
+        await worker.stop();
+      });
+
+      test('worker stop schedules a retry instead of erroring the in-flight row', async () => {
+        const r = enqueueOne(queue, 'GD-STOP');
+        const { app } = makeStubApp();
+        const worker = makeWorker(app, () => true, { guaranteedDelivery: true, maxAttempts: 0 });
+        worker.start();
+
+        await waitFor(() => worker.hasInFlight());
+        await worker.stop();
+
+        expect(queue.getById(r.id)?.state).toBe(MessageState.QUEUED);
+        expect(queue.getById(r.id)?.errorCode).toBe(QueueErrorCode.WorkerStopped);
+      });
+
+      test('explicit maxAttempts caps guaranteed-mode retries', async () => {
+        const r = enqueueOne(queue, 'GD-CAP');
+        const { app } = makeStubApp();
+        const worker = makeWorker(app, () => true, { guaranteedDelivery: true, maxAttempts: 2 });
+        worker.start();
+
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          await waitFor(() => worker.hasInFlight(), 2000);
+          worker.onServerResponse(makeResponse(r.callbackId, 200, makeAckBody('AE')));
+          await waitFor(() => queue.getById(r.id)?.state !== MessageState.PROCESSING);
+        }
+
+        const final = queue.getById(r.id);
+        // UpstreamError (AE/CE) is not a permanent reject → exhausted retries land
+        // in `failed`, not `rejected`.
+        expect(final?.state).toBe(MessageState.FAILED);
+        expect(final?.errorCode).toBe(QueueErrorCode.UpstreamError);
+        expect(final?.lastError).toContain('2 attempts exhausted');
+        await worker.stop();
+      });
+    });
+
+    test('setRetryPolicy applies to subsequent failures', async () => {
+      const r = enqueueOne(queue, 'SWAP1');
+      const { app } = makeStubApp();
+      const worker = makeWorker(app, () => true, { enabled: false });
+      worker.setRetryPolicy(fastRetryPolicy);
+      worker.start();
+
+      await waitFor(() => worker.hasInFlight());
+      worker.onServerResponse(makeResponse(r.callbackId, 503, 'down'));
+      await waitFor(() => queue.getById(r.id)?.state === MessageState.QUEUED);
+      expect(queue.getById(r.id)?.errorCode).toBe(QueueErrorCode.ServerError);
+
+      await waitFor(() => worker.hasInFlight(), 2000);
+      worker.onServerResponse(makeResponse(r.callbackId, 200));
+      await waitFor(() => queue.getById(r.id)?.state === MessageState.PROCESSED);
+      await worker.stop();
+    });
+  });
+});
+
+describe('computeRetryDelayMs', () => {
+  const policy: RetryPolicy = {
+    enabled: true,
+    guaranteedDelivery: false,
+    baseDelayMs: 1000,
+    maxDelayMs: 60_000,
+    maxAttempts: 0,
+    backoffMultiplier: 2,
+  };
+
+  test('grows exponentially from baseDelayMs', () => {
+    expect(computeRetryDelayMs(policy, 1)).toBe(1000);
+    expect(computeRetryDelayMs(policy, 2)).toBe(2000);
+    expect(computeRetryDelayMs(policy, 3)).toBe(4000);
+    expect(computeRetryDelayMs(policy, 5)).toBe(16000);
+  });
+
+  test('caps at maxDelayMs', () => {
+    expect(computeRetryDelayMs(policy, 7)).toBe(60_000);
+    expect(computeRetryDelayMs(policy, 50)).toBe(60_000);
+  });
+
+  test('multiplier 1 gives a fixed interval', () => {
+    const fixed = { ...policy, backoffMultiplier: 1 };
+    expect(computeRetryDelayMs(fixed, 1)).toBe(1000);
+    expect(computeRetryDelayMs(fixed, 10)).toBe(1000);
   });
 });
 

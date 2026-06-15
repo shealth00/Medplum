@@ -232,6 +232,57 @@ describe('DurableQueue', () => {
     expect(queue.getById(r2.row.id)?.state).toBe(MessageState.QUEUED);
   });
 
+  test('scheduleRetry returns a processing row to queued with next_attempt_at and error metadata', () => {
+    const r = queue.enqueue(makeEnqueueInput({ channelName: 'R', msgControlId: 'RTY1' }));
+    if (r.kind !== 'inserted') {
+      throw new Error('expected inserted');
+    }
+    const claimed = queue.claimNext('R');
+    expect(claimed?.attemptCount).toBe(1);
+
+    const nextAttemptAt = Date.now() + 60_000;
+    expect(queue.scheduleRetry(r.row.id, 'Server returned 503', QueueErrorCode.ServerError, nextAttemptAt)).toBe(true);
+
+    const rescheduled = queue.getById(r.row.id);
+    expect(rescheduled?.state).toBe(MessageState.QUEUED);
+    expect(rescheduled?.lastError).toBe('Server returned 503');
+    expect(rescheduled?.errorCode).toBe(QueueErrorCode.ServerError);
+    expect(rescheduled?.nextAttemptAt).toBe(nextAttemptAt);
+    expect(rescheduled?.processingStartedAt).toBeNull();
+    // Unlike requeue, the attempt still counts — it reached the server.
+    expect(rescheduled?.attemptCount).toBe(1);
+
+    // scheduleRetry only applies to processing rows.
+    expect(queue.scheduleRetry(r.row.id, 'again', QueueErrorCode.ServerError, nextAttemptAt)).toBe(false);
+  });
+
+  test('claimNext honors next_attempt_at and blocks the channel head-of-line', () => {
+    const now = Date.now();
+    const r1 = queue.enqueue(makeEnqueueInput({ channelName: 'R', msgControlId: 'HOL1' }));
+    const r2 = queue.enqueue(makeEnqueueInput({ channelName: 'R', msgControlId: 'HOL2' }));
+    if (r1.kind !== 'inserted' || r2.kind !== 'inserted') {
+      throw new Error('expected inserted');
+    }
+    queue.claimNext('R', now);
+    queue.scheduleRetry(r1.row.id, 'Server returned 503', QueueErrorCode.ServerError, now + 5000);
+
+    // Head row is backing off: nothing claimable — including r2, which must NOT
+    // skip ahead of r1 (per-channel FIFO ordering).
+    expect(queue.claimNext('R', now)).toBeNull();
+    expect(queue.claimNext('R', now + 4999)).toBeNull();
+
+    // Once the backoff elapses, the retried row comes out first, with
+    // next_attempt_at cleared and attempt_count bumped.
+    const reclaimed = queue.claimNext('R', now + 5000);
+    expect(reclaimed?.id).toBe(r1.row.id);
+    expect(reclaimed?.attemptCount).toBe(2);
+    expect(reclaimed?.nextAttemptAt).toBeNull();
+
+    // And the channel resumes normal FIFO behind it.
+    queue.markProcessed(r1.row.id, AckOutcome.DELIVERED);
+    expect(queue.claimNext('R', now + 5000)?.id).toBe(r2.row.id);
+  });
+
   test('markProcessed records the source-leg ack outcome and processed timestamp', () => {
     const r = queue.enqueue(makeEnqueueInput({ msgControlId: 'TS1' }));
     if (r.kind !== 'inserted') {
@@ -326,8 +377,8 @@ describe('DurableQueue', () => {
     }
     queue.claimNext('P'); // P → processing
 
-    const promoted = queue.recoverOnStartup(1700000000000);
-    expect(promoted).toBe(1);
+    const result = queue.recoverOnStartup(1700000000000);
+    expect(result).toEqual({ failed: 1, requeued: 0 });
     expect(queue.getById(prow.row.id)?.state).toBe(MessageState.FAILED);
     expect(queue.getById(prow.row.id)?.lastError).toContain('interrupted');
     expect(queue.getById(prow.row.id)?.errorCode).toBe(QueueErrorCode.Interrupted);
@@ -339,7 +390,33 @@ describe('DurableQueue', () => {
     expect(queue.getById(qrow.row.id)?.state).toBe(MessageState.QUEUED);
 
     // Re-running is a no-op now that no rows are in processing.
-    expect(queue.recoverOnStartup()).toBe(0);
+    expect(queue.recoverOnStartup()).toEqual({ failed: 0, requeued: 0 });
+  });
+
+  test('recoverOnStartup requeues guaranteed-delivery rows instead of erroring them', () => {
+    const guaranteed = queue.enqueue(
+      makeEnqueueInput({ channelName: 'G', msgControlId: 'GD1', guaranteedDelivery: true })
+    );
+    const normal = queue.enqueue(makeEnqueueInput({ channelName: 'N', msgControlId: 'NORM1' }));
+    if (guaranteed.kind !== 'inserted' || normal.kind !== 'inserted') {
+      throw new Error('expected inserted');
+    }
+    expect(guaranteed.row.guaranteedDelivery).toBe(true);
+    expect(normal.row.guaranteedDelivery).toBe(false);
+    queue.claimNext('G');
+    queue.claimNext('N');
+
+    expect(queue.recoverOnStartup()).toEqual({ failed: 1, requeued: 1 });
+
+    const recovered = queue.getById(guaranteed.row.id);
+    expect(recovered?.state).toBe(MessageState.QUEUED);
+    expect(recovered?.errorCode).toBe(QueueErrorCode.Interrupted);
+    expect(recovered?.nextAttemptAt).toBeNull();
+    // Immediately claimable again — the guarantee survives the restart.
+    expect(queue.claimNext('G')?.id).toBe(guaranteed.row.id);
+
+    // The non-guaranteed row is ambiguous (interrupted) → review-only `failed`.
+    expect(queue.getById(normal.row.id)?.state).toBe(MessageState.FAILED);
   });
 
   test('enqueueRejected creates a nacked audit row with last_error, error_code, and ack_outcome=not_owed', () => {

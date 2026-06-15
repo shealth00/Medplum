@@ -2,11 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { AgentTransmitResponse, ILogger } from '@medplum/core';
-import { ContentType, normalizeErrorString, sleep } from '@medplum/core';
+import { ContentType, Hl7Message, normalizeErrorString, sleep } from '@medplum/core';
 import type { App } from '../app';
 import type { DurableQueue } from './durable-queue';
 import type { InboundRow } from './types';
-import { AckOutcome, MessageState, QueueError, QueueErrorCode } from './types';
+import {
+  AckOutcome,
+  GUARANTEED_TERMINAL_CODES,
+  MessageState,
+  PERMANENT_ERROR_CODES,
+  QueueError,
+  QueueErrorCode,
+  RETRYABLE_ERROR_CODES,
+} from './types';
 
 /**
  * Maximum time we wait for the Medplum server to respond to an
@@ -17,11 +25,99 @@ export const DEFAULT_WORKER_RESPONSE_TIMEOUT_MS = 60_000;
 /** Polling delay when the queue is empty (in addition to wake-on-notify). */
 export const DEFAULT_WORKER_IDLE_POLL_MS = 250;
 
+/**
+ * Per-channel auto-retry policy for the **Path-2** leg (queue → Bot), resolved
+ * from endpoint query params layered over agent settings (see
+ * `resolveRetryPolicy` in hl7.ts). It governs ONLY re-dispatch of a `failed`
+ * row's Bot leg — never the source-leg ACK delivery (that recovers via Path-1
+ * source retransmit, not re-dispatch).
+ *
+ * The policy never retries on the `failed` state alone. It gates on the row's
+ * {@link QueueErrorCode}:
+ * - Normal mode: retry only the transient codes ({@link RETRYABLE_ERROR_CODES}).
+ *   Ambiguous codes (response timeout, interrupted, worker-stopped, dispatch
+ *   failure) are left `failed` for operator review — the server may already have
+ *   processed the message, so re-dispatch could double-process.
+ * - guaranteedDelivery mode: retry every failure (ambiguous codes included,
+ *   duplication risk accepted) until upstream gives a definitive answer — an
+ *   MSA-1 of AA/CA (settled) or AR/CR (terminal {@link GUARANTEED_TERMINAL_CODES}).
+ *
+ * guaranteedDelivery is the **default** today — see {@link DEFAULT_RETRY_POLICY}
+ * for why. Operators who want exactly-once semantics opt out per channel
+ * (`guaranteedDelivery=false`) and dedupe in their Bot.
+ */
+export interface RetryPolicy {
+  /** Master switch. On by default; opt out via the autoRetry URL param / channelAutoRetry agent setting. */
+  enabled: boolean;
+  /**
+   * Keep retrying until upstream gives a definitive answer for the message
+   * (MSA-1 of AA/CA → processed, AR/CR → rejected), even across the ambiguous
+   * failures that could cause duplicate delivery. **On by default** (see
+   * {@link DEFAULT_RETRY_POLICY}); opt out per channel with
+   * `guaranteedDelivery=false`. Requires `enabled`; policy resolution forces
+   * this off when autoRetry is disabled (warning only if it was set explicitly).
+   */
+  guaranteedDelivery: boolean;
+  /** Delay before the first retry. */
+  baseDelayMs: number;
+  /** Cap on the computed backoff delay. */
+  maxDelayMs: number;
+  /** Total dispatch attempts before a retryable failure becomes terminal. 0 = retry indefinitely. */
+  maxAttempts: number;
+  /** Exponential base: delay = baseDelayMs * backoffMultiplier^(attempt-1). 1 = fixed interval. */
+  backoffMultiplier: number;
+}
+
+/**
+ * Cap on dispatch attempts in **normal** (non-guaranteed) mode before a
+ * transient failure becomes terminal `failed`. guaranteedDelivery overrides this
+ * to 0 (unlimited) — it cannot guarantee delivery while giving up after N tries.
+ * Kept separate from {@link DEFAULT_RETRY_POLICY} because the default policy is
+ * guaranteed (maxAttempts 0); this is the fallback only when a channel opts out.
+ */
+export const DEFAULT_NORMAL_MODE_MAX_ATTEMPTS = 10;
+
+/**
+ * The policy a channel gets with zero configuration: **guaranteed at-least-once
+ * delivery**, retrying every failure indefinitely (`maxAttempts: 0`).
+ *
+ * This is guaranteed-by-default for a historical reason: the Medplum server's
+ * agent WebSocket transmit handler collapses every Bot-execution failure to HTTP
+ * 400 (ws/agent.ts) and does NOT disambiguate a permanent rejection from a
+ * transient/ephemeral one. With no reliable transient-vs-permanent signal, the
+ * only safe default is to assume every error might be ephemeral and keep
+ * retrying — otherwise a retryable failure would be silently dropped. The cost
+ * is possible duplicate delivery; operators who need exactly-once should either
+ * opt out (`guaranteedDelivery=false`) or dedupe in their Bot — e.g. record
+ * processed message control IDs on a FHIR resource such as `MessageHeader` and
+ * skip a control ID that has already been handled.
+ */
+export const DEFAULT_RETRY_POLICY: RetryPolicy = {
+  enabled: true,
+  guaranteedDelivery: true,
+  baseDelayMs: 1_000,
+  maxDelayMs: 60_000,
+  maxAttempts: 0,
+  backoffMultiplier: 2,
+};
+
+/**
+ * @param policy - The channel's retry policy.
+ * @param failedAttemptCount - How many dispatch attempts have failed so far (>= 1).
+ * @returns Backoff delay before the next attempt, in milliseconds.
+ */
+export function computeRetryDelayMs(policy: RetryPolicy, failedAttemptCount: number): number {
+  const exponent = Math.max(0, failedAttemptCount - 1);
+  return Math.min(policy.maxDelayMs, policy.baseDelayMs * policy.backoffMultiplier ** exponent);
+}
+
 export interface ChannelQueueWorkerOptions {
   channelName: string;
   app: App;
   queue: DurableQueue;
   log: ILogger;
+  /** Auto-retry policy; default {@link DEFAULT_RETRY_POLICY} (enabled, guaranteed delivery). */
+  retryPolicy?: RetryPolicy;
   /** Override for unit tests; default {@link DEFAULT_WORKER_RESPONSE_TIMEOUT_MS}. */
   responseTimeoutMs?: number;
   /** Override for unit tests; default {@link DEFAULT_WORKER_IDLE_POLL_MS}. */
@@ -79,6 +175,7 @@ export class ChannelQueueWorker {
   private readonly responseTimeoutMs: number;
   private readonly idlePollMs: number;
   private readonly sendAck: ChannelQueueWorkerOptions['sendAck'];
+  private retryPolicy: RetryPolicy;
 
   private running = false;
   private stopping = false;
@@ -96,7 +193,18 @@ export class ChannelQueueWorker {
     this.responseTimeoutMs = options.responseTimeoutMs ?? DEFAULT_WORKER_RESPONSE_TIMEOUT_MS;
     this.idlePollMs = options.idlePollMs ?? DEFAULT_WORKER_IDLE_POLL_MS;
     this.sendAck = options.sendAck;
+    this.retryPolicy = options.retryPolicy ?? DEFAULT_RETRY_POLICY;
     this.wakeSignal = makeWakeSignal();
+  }
+
+  /**
+   * Replaces the retry policy. Called on channel config reloads — the worker
+   * outlives `reloadConfig`, so policy changes are pushed rather than re-read.
+   * Applies to the next failure; an already-scheduled retry keeps its delay.
+   * @param policy - The newly resolved policy.
+   */
+  setRetryPolicy(policy: RetryPolicy): void {
+    this.retryPolicy = policy;
   }
 
   /** Starts the dispatch loop. No-op if already started. */
@@ -178,8 +286,10 @@ export class ChannelQueueWorker {
   /**
    * Stops the dispatch loop. Cancels any in-flight dispatch by rejecting its
    * pending response Promise with `worker-stopped` — an ambiguous outcome (we
-   * don't know whether the server processed the message). The row is marked
-   * `failed` for operator review; an operator decides whether to replay.
+   * don't know whether the server processed the message). Because `worker-stopped`
+   * is an ambiguous code, normal channels leave the row `failed` for operator
+   * review (never silently re-dispatched); guaranteed-delivery channels schedule
+   * a retry so the row resumes after restart.
    */
   async stop(): Promise<void> {
     if (!this.running) {
@@ -213,7 +323,8 @@ export class ChannelQueueWorker {
    *
    * If the request already went out on the wire, the outcome is ambiguous (the
    * server may have processed it and the response was lost), so we leave the
-   * pending dispatch alone and let the response timeout mark it `errored`.
+   * pending dispatch alone and let the response timeout route it through
+   * {@link handleFailure} (review-only in normal mode, retried under guaranteed).
    */
   onWebSocketDisconnect(): void {
     const pending = this.pending;
@@ -262,14 +373,10 @@ export class ChannelQueueWorker {
         return;
       }
       // A dispatch-leg failure (timeout, worker-stopped, unclassified) is always
-      // transient/ambiguous — never a rejection of the message — so it lands in
-      // `failed`, the retry/review bucket.
+      // transient/ambiguous — never a rejection of the message. handleFailure
+      // gates it: review-only in normal mode, retried under guaranteed delivery.
       const code = err instanceof QueueError ? err.code : QueueErrorCode.DispatchFailed;
-      const msg = normalizeErrorString(err);
-      this.queue.markFailed(row.id, msg, code);
-      this.log.error(
-        `Row id=${row.id} (control id=${row.msgControlId ?? 'n/a'}) failed during dispatch (${code}): ${msg}`
-      );
+      this.handleFailure(row, code, normalizeErrorString(err));
       return;
     }
 
@@ -291,25 +398,52 @@ export class ChannelQueueWorker {
     this.queue.recordServerResponse(row.id, response.statusCode ?? null, response.body ?? null);
 
     const statusCode = response.statusCode ?? 0;
-    if (statusCode >= 400) {
-      const msg = `Server returned ${statusCode}: ${response.body ?? ''}`;
-      const code = classifyStatusCode(statusCode);
-      // A permanent 4xx means the Bot rejected the message itself (`rejected`,
-      // never retried); 5xx / 429 is a transient Bot-leg failure (`failed`).
-      if (code === QueueErrorCode.ServerRejected) {
-        this.queue.markRejected(row.id, msg, code);
-      } else {
-        this.queue.markFailed(row.id, msg, code);
+    if (this.retryPolicy.guaranteedDelivery) {
+      // Guaranteed delivery: the upstream HL7 ACK code (MSA-1) is the source of
+      // truth, not the HTTP status. AA/CA → accepted (fall through to success);
+      // AR/CR → definitive reject (terminal `rejected`); AE/CE or any failure
+      // without a parseable AA/CA → keep retrying until upstream answers
+      // definitively. This deliberately retries the ambiguous codes too — the
+      // duplication risk the operator opted into by enabling guaranteedDelivery.
+      const ackCode = parseAckCode(response.body);
+      if (ackCode === 'AR' || ackCode === 'CR') {
+        this.handleFailure(
+          row,
+          QueueErrorCode.UpstreamRejected,
+          `Upstream rejected the message (${ackCode}): ${response.body ?? ''}`
+        );
+        return;
       }
-      this.log.warn(`Row id=${row.id} (control id=${row.msgControlId ?? 'n/a'}) ${code}: ${msg}`);
+      if (ackCode === 'AE' || ackCode === 'CE') {
+        this.handleFailure(
+          row,
+          QueueErrorCode.UpstreamError,
+          `Upstream returned an error ACK (${ackCode}): ${response.body ?? ''}`
+        );
+        return;
+      }
+      if (ackCode !== 'AA' && ackCode !== 'CA' && statusCode >= 400) {
+        this.handleFailure(
+          row,
+          classifyStatusCode(statusCode),
+          `Server returned ${statusCode}: ${response.body ?? ''}`
+        );
+        return;
+      }
+    } else if (statusCode >= 400) {
+      // Normal mode: the HTTP status is the Bot-leg verdict. A permanent 4xx is
+      // a `rejected` message (never retried); 5xx / 429 is a transient `failed`
+      // (auto-retried). handleFailure applies that gate.
+      this.handleFailure(row, classifyStatusCode(statusCode), `Server returned ${statusCode}: ${response.body ?? ''}`);
       return;
     }
 
-    // The Bot accepted the message (2xx): the row is `processed`. Delivering the
-    // ACK back to the source is a SEPARATE leg recorded in ack_outcome — a closed
-    // source connection yields `processed` + `undelivered`, never a Bot-leg
-    // failure, and is therefore never re-dispatched. The source recovers it by
-    // retransmitting, which replays the stored ACK (handleDuplicate, hl7.ts).
+    // The Bot accepted the message (2xx, or guaranteed-mode AA/CA): the row is
+    // `processed`. Delivering the ACK back to the source is a SEPARATE leg
+    // recorded in ack_outcome — a closed source connection yields `processed` +
+    // `undelivered`, never a Bot-leg failure, and is therefore never
+    // re-dispatched. The source recovers it by retransmitting, which replays the
+    // stored ACK (handleDuplicate, hl7.ts).
 
     // In aaMode the deferred-commit ACK already sent the source an `AA` at intake
     // (hl7.ts handleMessageDurable → sendCommitAck), and aaMode's contract is
@@ -336,11 +470,72 @@ export class ChannelQueueWorker {
       ackError = err;
     }
     this.queue.markProcessed(row.id, ackOk ? AckOutcome.DELIVERED : AckOutcome.UNDELIVERED);
+    if (row.attemptCount > 1) {
+      this.log.info(
+        `Row id=${row.id} (control id=${row.msgControlId ?? 'n/a'}) Bot leg succeeded after ${row.attemptCount} attempts`
+      );
+    }
     if (!ackOk) {
       const detail = ackError ? `: ${normalizeErrorString(ackError)}` : '';
       this.log.warn(
         `Row id=${row.id} (control id=${row.msgControlId ?? 'n/a'}) processed upstream but ACK delivery to source failed${detail}; awaiting source retransmit to replay`
       );
+    }
+  }
+
+  /**
+   * Single decision point for every post-commit Bot-leg failure — where the
+   * two-path split actually changes retry behavior.
+   *
+   * The retry GATE keys off the {@link QueueErrorCode}, NEVER the `failed` state
+   * alone (which holds transient AND ambiguous codes):
+   * - Normal mode: retry only the **transient** codes ({@link RETRYABLE_ERROR_CODES}:
+   *   `ServerError`/5xx, `ServerRateLimited`/429) — they cannot duplicate work
+   *   because the server provably never accepted the message. The **ambiguous**
+   *   codes (`ResponseTimeout`, `Interrupted`, `WorkerStopped`, `DispatchFailed`)
+   *   are NOT retried: the server may already have processed the message, so a
+   *   blind re-dispatch could double-process. They stay `failed` for operator
+   *   review.
+   * - guaranteedDelivery mode: retry everything except a definitive upstream
+   *   reject ({@link GUARANTEED_TERMINAL_CODES}) — ambiguous codes included,
+   *   accepting the duplication risk.
+   *
+   * A retry stays `queued` (via {@link DurableQueue.scheduleRetry}); otherwise the
+   * terminal state is chosen by classification — permanent codes
+   * ({@link PERMANENT_ERROR_CODES}) → `rejected`, everything else → `failed`.
+   * @param row - The row that failed; `attemptCount` reflects the attempt that just failed.
+   * @param code - Classification attached at the failure site.
+   * @param message - Human-readable error, written to `last_error` either way.
+   */
+  private handleFailure(row: InboundRow, code: QueueErrorCode, message: string): void {
+    const rowDesc = `Row id=${row.id} (control id=${row.msgControlId ?? 'n/a'})`;
+    const policy = this.retryPolicy;
+    const retryable = policy.guaranteedDelivery
+      ? !GUARANTEED_TERMINAL_CODES.has(code)
+      : RETRYABLE_ERROR_CODES.has(code);
+    if (policy.enabled && retryable) {
+      const attemptsRemain = policy.maxAttempts === 0 || row.attemptCount < policy.maxAttempts;
+      if (attemptsRemain) {
+        const delayMs = computeRetryDelayMs(policy, row.attemptCount);
+        if (this.queue.scheduleRetry(row.id, message, code, Date.now() + delayMs)) {
+          const attemptDesc = `attempt ${row.attemptCount + 1}${policy.maxAttempts > 0 ? `/${policy.maxAttempts}` : ''}`;
+          this.log.warn(`${rowDesc} failed (${code}), retrying in ${delayMs}ms (${attemptDesc}): ${message}`);
+          return;
+        }
+        // Row was no longer in `processing` (e.g. raced with shutdown recovery) —
+        // fall through to the terminal transition, which is a no-op for the same reason.
+      } else {
+        message = `${message} (${row.attemptCount} attempts exhausted)`;
+      }
+    }
+    // Not retried (or exhausted): land on the terminal state by classification.
+    if (PERMANENT_ERROR_CODES.has(code)) {
+      this.queue.markRejected(row.id, message, code);
+      this.log.error(`${rowDesc} rejected (${code}): ${message}`);
+    } else {
+      // Transient/ambiguous codes the policy isn't retrying — left for operator review.
+      this.queue.markFailed(row.id, message, code);
+      this.log.error(`${rowDesc} failed (${code}, operator review): ${message}`);
     }
   }
 
@@ -404,6 +599,25 @@ function classifyStatusCode(statusCode: number): QueueErrorCode {
     return QueueErrorCode.ServerError;
   }
   return QueueErrorCode.ServerRejected;
+}
+
+/**
+ * Extracts the MSA-1 acknowledgment code from an HL7 ACK body, if there is one.
+ * Used in guaranteed-delivery mode, where the upstream ACK code — not the HTTP
+ * status — decides whether the message is settled. Anything unparseable returns
+ * undefined and the caller falls back to status-code handling.
+ * @param body - The server response body (expected to be an HL7 ACK message).
+ * @returns The uppercased MSA-1 value (e.g. 'AA', 'AE', 'AR', 'CA', 'CE', 'CR'), or undefined.
+ */
+function parseAckCode(body: string | undefined): string | undefined {
+  if (!body) {
+    return undefined;
+  }
+  try {
+    return Hl7Message.parse(body).getSegment('MSA')?.getField(1)?.toString()?.toUpperCase() || undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function makeWakeSignal(): { promise: Promise<void>; resolve: () => void } {
