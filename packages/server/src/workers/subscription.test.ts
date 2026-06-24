@@ -971,12 +971,14 @@ describe('Subscription Worker', () => {
           },
         ],
       });
+      // Only the bot execution AuditEvent (type 'execute') is written to DB;
+      // the subscription delivery AuditEvent (type 'transmit') is always sent to logs for bot subscriptions.
       expect(bundle.entry?.length).toStrictEqual(1);
 
-      const auditEvent = bundle.entry?.[0]?.resource as AuditEvent;
-      expect(auditEvent.outcomeDesc).toStrictEqual('Bots not enabled');
-      expect(auditEvent.period).toBeDefined();
-      expect(auditEvent.entity).toHaveLength(3);
+      const botAuditEvent = bundle.entry?.[0]?.resource as AuditEvent;
+      expect(botAuditEvent.outcomeDesc).toStrictEqual('Bots not enabled');
+      expect(botAuditEvent.period).toBeDefined();
+      expect(botAuditEvent.entity).toHaveLength(3);
     }));
 
   test('Execute bot subscriptions', () =>
@@ -1032,6 +1034,8 @@ describe('Subscription Worker', () => {
           },
         ],
       });
+      // Only the bot execution AuditEvent (type 'execute') is written to DB;
+      // the subscription delivery AuditEvent (type 'transmit') is always sent to logs for bot subscriptions.
       expect(bundle.entry?.length).toStrictEqual(1);
       expect(bundle.entry?.[0]?.resource?.outcome).toStrictEqual('0');
     }));
@@ -1090,8 +1094,76 @@ describe('Subscription Worker', () => {
           },
         ],
       });
+      // Only the bot execution AuditEvent (type 'execute') is written to DB;
+      // the subscription delivery AuditEvent (type 'transmit') is always sent to logs for bot subscriptions.
       expect(bundle.entry?.length).toStrictEqual(1);
       expect(bundle.entry?.[0]?.resource?.outcome).toStrictEqual('0');
+    }));
+
+  test('Bot subscription delivery AuditEvent always goes to log, never DB', () =>
+    withTestContext(async () => {
+      const bot = await botRepo.createResource<Bot>({
+        resourceType: 'Bot',
+        name: 'Test Bot',
+        runtimeVersion: 'awslambda',
+        code: `export async function handler(medplum, event) { return event.input; }`,
+      });
+
+      await systemRepo.createResource<ProjectMembership>({
+        resourceType: 'ProjectMembership',
+        project: { reference: 'Project/' + bot.meta?.project },
+        user: createReference(bot),
+        profile: createReference(bot),
+      });
+
+      // Subscription explicitly requests 'resource' destination — bot subscriptions should ignore this
+      // and always send the subscription delivery AuditEvent to logs only.
+      const subscription = await botRepo.createResource<Subscription>({
+        resourceType: 'Subscription',
+        reason: 'test',
+        status: 'active',
+        criteria: 'Patient',
+        channel: { type: 'rest-hook', endpoint: getReferenceString(bot) },
+        extension: [
+          {
+            url: 'https://medplum.com/fhir/StructureDefinition/subscription-audit-event-destination',
+            valueCode: 'resource',
+          },
+        ],
+      });
+
+      const patient = await botRepo.createResource<Patient>({
+        resourceType: 'Patient',
+        name: [{ given: ['Alice'], family: 'Smith' }],
+      });
+
+      const logSpy = jest.spyOn(console, 'log').mockImplementation(() => undefined);
+
+      await findAndExecSubscriptionJob(patient, 'create');
+
+      // No subscription delivery AuditEvent (type 'transmit') should be written to DB,
+      // even though the subscription extension requests 'resource'.
+      const bundle = await botRepo.search<AuditEvent>({
+        resourceType: 'AuditEvent',
+        filters: [{ code: 'entity', operator: Operator.EQUALS, value: getReferenceString(subscription) }],
+      });
+      const transmitEvents = bundle.entry?.filter((e) => e.resource?.type?.code === 'transmit');
+      expect(transmitEvents?.length ?? 0).toStrictEqual(0);
+
+      // Instead, the subscription delivery AuditEvent should appear in logs.
+      const loggedAuditEvent = logSpy.mock.calls
+        .map((args) => {
+          try {
+            return JSON.parse(args[0]);
+          } catch {
+            return null;
+          }
+        })
+        .find((obj) => obj?.resourceType === 'AuditEvent' && obj?.type?.code === 'transmit');
+      expect(loggedAuditEvent).toBeDefined();
+      expect(loggedAuditEvent.outcome).toStrictEqual('0');
+
+      logSpy.mockRestore();
     }));
 
   test('Execute Bot from linked Project', () =>
