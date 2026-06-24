@@ -15,6 +15,7 @@ import { Calendar } from '../../components/Calendar';
 import { AppointmentDetails } from '../../components/schedule/AppointmentDetails';
 import { CreateVisit } from '../../components/schedule/CreateVisit';
 import type { Range } from '../../types/scheduling';
+import { encounterUrl } from '../../utils/encounter';
 import { showErrorNotification } from '../../utils/notifications';
 import { mergeOverlappingSlots } from '../../utils/slots';
 import { FindPane } from './FindPane';
@@ -176,6 +177,24 @@ export function SchedulePage(): JSX.Element | null {
     [appointmentDetailsHandlers]
   );
 
+  const handleDoubleClickAppointment = useCallback(
+    async (appointment: Appointment) => {
+      if (!isResourceWithId(appointment)) {
+        showErrorNotification("Can't navigate to unsaved appointment");
+        return;
+      }
+      try {
+        const encounter = await medplum.searchOne('Encounter', { appointment: getReferenceString(appointment) });
+        if (encounter) {
+          await navigate(encounterUrl(encounter));
+        }
+      } catch (error) {
+        showErrorNotification(error);
+      }
+    },
+    [medplum, navigate]
+  );
+
   const height = window.innerHeight - 60;
 
   const handleAppointmentUpdate = useCallback(
@@ -242,6 +261,7 @@ export function SchedulePage(): JSX.Element | null {
               style={{ height: '100%' }}
               onSelectInterval={handleSelectInterval}
               onSelectAppointment={handleSelectAppointment}
+              onDoubleClickAppointment={handleDoubleClickAppointment}
               onSelectSlot={handleSelectSlot}
               slots={slots ?? []}
               appointments={appointments ?? []}
@@ -259,6 +279,11 @@ export function SchedulePage(): JSX.Element | null {
             />
           )}
         </div>
+      </div>
+      <div>
+        <Text size="sm" color="dimmed" fs="italic">
+          Hint: Double-click on an appointment to jump to the encounter details.
+        </Text>
       </div>
 
       {/* Modals */}
