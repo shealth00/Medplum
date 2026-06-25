@@ -23,7 +23,7 @@ import {
   loadDataType,
   normalizeCreateBinaryOptions,
 } from '@medplum/core';
-import type { FhirRequest, HttpMethod } from '@medplum/fhir-router';
+import type { FhirRepository, FhirRequest, HttpMethod } from '@medplum/fhir-router';
 import { FhirRouter, MemoryRepository } from '@medplum/fhir-router';
 import type {
   Agent,
@@ -114,12 +114,12 @@ export interface MockClientOptions extends Pick<
 export type MockFetchOverrideOptions = {
   client: MockFetchClient;
   router: FhirRouter;
-  repo: MemoryRepository;
+  repo: FhirRepository;
 };
 
 export class MockClient extends MedplumClient {
   readonly router: FhirRouter;
-  readonly repo: MemoryRepository;
+  readonly repo: FhirRepository;
   readonly client: MockFetchClient;
   readonly debug: boolean;
   activeLoginOverride?: LoginState;
@@ -131,7 +131,7 @@ export class MockClient extends MedplumClient {
     const baseUrl = clientOptions?.baseUrl ?? 'https://example.com/';
 
     let router: FhirRouter;
-    let repo: MemoryRepository;
+    let repo: FhirRepository;
     let client: MockFetchClient;
 
     if (clientOptions?.mockFetchOverride) {
@@ -393,13 +393,13 @@ round-trip min/avg/max/stddev = 10.977/14.975/23.159/4.790 ms
 
 export class MockFetchClient {
   readonly router: FhirRouter;
-  readonly repo: MemoryRepository;
+  readonly repo: FhirRepository;
   readonly baseUrl: string;
   readonly debug: boolean;
   initialized = false;
   initPromise?: Promise<void>;
 
-  constructor(router: FhirRouter, repo: MemoryRepository, baseUrl: string, debug = false) {
+  constructor(router: FhirRouter, repo: FhirRepository, baseUrl: string, debug = false) {
     this.router = router;
     this.repo = repo;
     this.baseUrl = baseUrl;
