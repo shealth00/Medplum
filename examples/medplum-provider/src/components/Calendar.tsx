@@ -145,6 +145,7 @@ export function Calendar(props: {
   onSelectInterval?: (slotInfo: SlotInfo) => void;
   onSelectSlot?: (slot: Slot) => void;
   onSelectAppointment?: (appointment: Appointment) => void;
+  onDoubleClickAppointment?: (appointment: Appointment) => void;
   onRangeChange?: (range: Range) => void;
 }): JSX.Element {
   const [view, setView] = useState<View>('week');
@@ -177,7 +178,7 @@ export function Calendar(props: {
     [range, onRangeChange]
   );
 
-  const { onSelectAppointment, onSelectSlot } = props;
+  const { onSelectAppointment, onSelectSlot, onDoubleClickAppointment } = props;
 
   const handleSelectEvent = useCallback(
     (event: ScheduleEvent) => {
@@ -188,6 +189,15 @@ export function Calendar(props: {
       }
     },
     [onSelectAppointment, onSelectSlot]
+  );
+
+  const handleDoubleClickEvent = useCallback(
+    (event: ScheduleEvent) => {
+      if (event.type === 'appointment') {
+        onDoubleClickAppointment?.(event.appointment);
+      }
+    },
+    [onDoubleClickAppointment]
   );
 
   const events = useMemo(() => appointmentsToEvents(props.appointments), [props.appointments]);
@@ -239,6 +249,7 @@ export function Calendar(props: {
         onRangeChange={handleRangeChange}
         onSelectSlot={props.onSelectInterval}
         onSelectEvent={handleSelectEvent}
+        onDoubleClickEvent={handleDoubleClickEvent}
         onView={setView}
         // Default scroll to current time
         scrollToTime={date}
