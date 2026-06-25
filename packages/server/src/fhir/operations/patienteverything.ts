@@ -204,8 +204,18 @@ export async function searchPatientCompartment(
   target: WithId<Resource>,
   search?: Partial<SearchRequest>
 ): Promise<Bundle<WithId<Resource>>> {
-  const resourceList = getPatientCompartments().resource as CompartmentDefinitionResource[];
-  const types = search?.types ?? flatMapFilter(resourceList, (r) => (r.code === 'Binary' ? undefined : r.code));
+  const types = [];
+  if (search?.types) {
+    types.push(...search.types);
+  } else {
+    const resourceList = getPatientCompartments().resource as CompartmentDefinitionResource[];
+    for (const resourceType of resourceList) {
+      if (resourceType.code !== 'Binary' && repo.supportsInteraction(Operator.SEARCH, resourceType.code)) {
+        types.push(resourceType.code);
+      }
+    }
+  }
+
   types.push(target.resourceType);
   const uniqueTypes = Array.from(new Set(types));
   sortStringArray(uniqueTypes);
