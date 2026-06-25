@@ -18,7 +18,7 @@ import {
   toPeriod,
   toTypedValue,
 } from '@medplum/core';
-import type { Meta, Resource, ResourceType, SearchParameter } from '@medplum/fhirtypes';
+import type { Meta, Resource, SearchParameter } from '@medplum/fhirtypes';
 import { getConfig } from '../../config/loader';
 import type { ArrayColumnPaddingConfig } from '../../config/types';
 import { systemResourceProjectId } from '../../constants';
@@ -35,21 +35,20 @@ import { buildTokenColumns } from '../token-column';
 export type ColumnValue = boolean | number | string | undefined | null;
 
 export function buildDeletedResourceRow(
-  resourceType: ResourceType,
-  id: string,
-  projectId: string | undefined
+  resource: Resource,
+  lastUpdated: Date
 ): { id: string; lastUpdated: Date; deleted: boolean; projectId: string; content: string; __version: number } & Record<
   string,
   any
 > {
-  const lastUpdated = new Date();
-  const content = '';
+  const resourceType = resource.resourceType;
+  const id = resource.id as string;
   const columns = {
     id,
     lastUpdated,
     deleted: true,
-    projectId: projectId ?? systemResourceProjectId,
-    content,
+    projectId: resource.meta?.project ?? systemResourceProjectId,
+    content: '',
     __version: -1,
   };
 
