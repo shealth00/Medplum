@@ -1,10 +1,19 @@
 // SPDX-FileCopyrightText: Copyright Orangebot, Inc. and Medplum contributors
 // SPDX-License-Identifier: Apache-2.0
-import { allOk, concatUrls, ContentType, isString, normalizeErrorString } from '@medplum/core';
+import {
+  allOk,
+  badRequest,
+  concatUrls,
+  ContentType,
+  isString,
+  normalizeErrorString,
+  OperationOutcomeError,
+} from '@medplum/core';
 import type { FhirRequest, FhirResponse } from '@medplum/fhir-router';
 import type { Bundle, Patient, Resource } from '@medplum/fhirtypes';
 import bcrypt from 'bcrypt';
 import type { Request, Response } from 'express';
+import { Router } from 'express';
 import { base64url, compactDecrypt, CompactEncrypt } from 'jose';
 import { randomBytes, randomUUID } from 'node:crypto';
 import QRCode from 'qrcode';
@@ -15,9 +24,13 @@ import { getPatientEverything } from './patienteverything';
 import { buildOutputParameters, parseInputParameters } from './utils/parameters';
 
 const SHL_CONTENT_TYPE_FHIR_JSON = 'application/fhir+json';
+const SHL_CONTENT_TYPE_JOSE = 'application/jose';
 const SHL_PASSCODE_BCRYPT_ROUNDS = 10;
 
+type SmartHealthLinkMode = 'manifest' | 'direct';
+
 interface GenerateSmartHealthLinkParams {
+  mode?: SmartHealthLinkMode;
   _type?: string;
   exp?: number;
   label?: string;
@@ -42,11 +55,14 @@ interface SmartHealthLinkPayload {
 
 interface SmartHealthLinkRecord {
   id: string;
+  mode: SmartHealthLinkMode;
   projectId: string;
   patientReference: string;
   payload: SmartHealthLinkPayload;
   passcodeHash?: string;
-  files: SmartHealthLinkManifestFile[];
+  manifestFiles?: SmartHealthLinkManifestFile[];
+  directFile?: SmartHealthLinkDirectFile;
+  accessLog?: SmartHealthLinkAccessLogEntry[];
 }
 
 interface SmartHealthLinkManifestFile {
@@ -55,7 +71,22 @@ interface SmartHealthLinkManifestFile {
   lastUpdated: string;
 }
 
+interface SmartHealthLinkDirectFile {
+  contentType: typeof SHL_CONTENT_TYPE_FHIR_JSON;
+  encrypted: string;
+  lastUpdated: string;
+}
+
+interface SmartHealthLinkAccessLogEntry {
+  timestamp: string;
+  recipient: string;
+}
+
 const smartHealthLinkRecords = new Map<string, SmartHealthLinkRecord>();
+
+export const smartHealthLinkRouter = Router();
+smartHealthLinkRouter.post('/:id/manifest', smartHealthLinkManifestHandler);
+smartHealthLinkRouter.get('/:id/payload', smartHealthLinkPayloadHandler);
 
 export const generateSmartHealthLinkOperation = makeOperationDefinition(
   { scope: 'instance', resource: 'Patient' },
@@ -64,13 +95,15 @@ export const generateSmartHealthLinkOperation = makeOperationDefinition(
     code: 'generate-smart-health-link',
     affectsState: true,
     parameter: [
+      { use: 'in', name: 'mode', type: 'string', min: 0, max: '1' },
       { use: 'in', name: '_type', type: 'string', min: 0, max: '1' },
       { use: 'in', name: 'exp', type: 'integer', min: 0, max: '1' },
       { use: 'in', name: 'label', type: 'string', min: 0, max: '1' },
       { use: 'in', name: 'passcode', type: 'string', min: 0, max: '1' },
       { use: 'in', name: 'includeQrCode', type: 'boolean', min: 0, max: '1' },
       { use: 'out', name: 'shlink', type: 'string', min: 1, max: '1' },
-      { use: 'out', name: 'manifestUrl', type: 'string', min: 1, max: '1' },
+      { use: 'out', name: 'url', type: 'string', min: 1, max: '1' },
+      { use: 'out', name: 'manifestUrl', type: 'string', min: 0, max: '1' },
       { use: 'out', name: 'qrCodeDataUrl', type: 'string', min: 0, max: '1' },
       { use: 'out', name: 'id', type: 'id', min: 1, max: '1' },
     ],
@@ -99,6 +132,18 @@ export async function generateSmartHealthLinkHandler(req: FhirRequest): Promise<
   const ctx = getAuthenticatedContext();
   const patient = await ctx.repo.readResource<Patient>('Patient', req.params.id);
   const params = parseInputParameters<GenerateSmartHealthLinkParams>(generateSmartHealthLinkOperation, req);
+  const mode = params.mode ?? 'manifest';
+  if (mode !== 'manifest' && mode !== 'direct') {
+    throw new OperationOutcomeError(badRequest('Expected mode to be manifest or direct'));
+  }
+  if (mode === 'direct') {
+    if (params.exp === undefined) {
+      throw new OperationOutcomeError(badRequest('Expected exp for direct SMART Health Link'));
+    }
+    if (params.passcode) {
+      throw new OperationOutcomeError(badRequest('Passcode is not supported for direct SMART Health Links'));
+    }
+  }
   const bundle = await getPatientEverything(ctx.repo, patient, {
     _count: 1000,
     _type: params._type
@@ -108,33 +153,59 @@ export async function generateSmartHealthLinkHandler(req: FhirRequest): Promise<
   });
   const key = base64url.encode(randomBytes(32));
   const id = randomUUID();
-  const manifestUrl = concatUrls(getConfig().baseUrl, `/fhir/R4/.well-known/smart-health-links/${id}/manifest.json`);
+  const url = concatUrls(getConfig().baseUrl, `/shl/${id}/${mode === 'direct' ? 'payload' : 'manifest'}`);
+  let flag: string | undefined;
+  if (mode === 'direct') {
+    flag = 'U';
+  } else if (params.passcode) {
+    flag = 'P';
+  }
   const payload: SmartHealthLinkPayload = {
-    url: manifestUrl,
+    url,
     key,
     exp: params.exp,
-    flag: params.passcode ? 'P' : undefined,
+    flag,
     label: params.label,
     v: 1,
   };
-  const encryptedBundle = await encryptSmartHealthLinkFile(bundle, key);
-  smartHealthLinkRecords.set(id, {
+  const shlBundle: Bundle = mode === 'direct' ? { ...bundle, type: 'collection' } : bundle;
+  const encryptedBundle = await encryptSmartHealthLinkFile(shlBundle, key);
+  const record: SmartHealthLinkRecord = {
     id,
+    mode,
     projectId: ctx.project.id,
     patientReference: `Patient/${patient.id}`,
     payload,
     passcodeHash: params.passcode ? await hashPasscode(params.passcode) : undefined,
-    files: [
+  };
+  if (mode === 'direct') {
+    record.directFile = {
+      contentType: SHL_CONTENT_TYPE_FHIR_JSON,
+      encrypted: encryptedBundle,
+      lastUpdated: new Date().toISOString(),
+    };
+  } else {
+    record.manifestFiles = [
       {
         contentType: SHL_CONTENT_TYPE_FHIR_JSON,
         embedded: encryptedBundle,
         lastUpdated: new Date().toISOString(),
       },
-    ],
-  });
+    ];
+  }
+  smartHealthLinkRecords.set(id, record);
   const shlink = encodeSmartHealthLink(payload);
   const qrCodeDataUrl = params.includeQrCode ? await QRCode.toDataURL(shlink) : undefined;
-  return [allOk, buildOutputParameters(generateSmartHealthLinkOperation, { shlink, manifestUrl, qrCodeDataUrl, id })];
+  return [
+    allOk,
+    buildOutputParameters(generateSmartHealthLinkOperation, {
+      shlink,
+      url,
+      manifestUrl: mode === 'manifest' ? url : undefined,
+      qrCodeDataUrl,
+      id,
+    }),
+  ];
 }
 
 export async function resolveSmartHealthLinkHandler(req: FhirRequest): Promise<FhirResponse> {
@@ -143,7 +214,7 @@ export async function resolveSmartHealthLinkHandler(req: FhirRequest): Promise<F
     if (!isString(params.shlink)) {
       throw new Error('Expected shlink to be a string');
     }
-    const result = await resolveGeneratedSmartHealthLink(params.shlink, params.passcode);
+    const result = await resolveGeneratedSmartHealthLink(params.shlink, params.recipient, params.passcode);
     return [
       allOk,
       buildOutputParameters(resolveSmartHealthLinkOperation, {
@@ -167,17 +238,45 @@ export async function smartHealthLinkManifestHandler(req: Request, res: Response
     res.status(404).json({ error: 'SMART Health Link not found' });
     return;
   }
+  if (record.mode !== 'manifest') {
+    res.status(404).json({ error: 'SMART Health Link not found' });
+    return;
+  }
   const passcode = typeof req.body?.passcode === 'string' ? req.body.passcode : undefined;
   const outcome = await validateSmartHealthLinkRecord(record, passcode);
   if (outcome) {
     res.status(400).json({ error: outcome });
     return;
   }
+  const recipient = typeof req.body?.recipient === 'string' ? req.body.recipient : undefined;
+  logSmartHealthLinkAccess(record, recipient);
   res.status(200).contentType(ContentType.JSON).json(buildSmartHealthLinkManifest(record));
+}
+
+export async function smartHealthLinkPayloadHandler(req: Request, res: Response): Promise<void> {
+  const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+  const record = smartHealthLinkRecords.get(id);
+  if (record?.mode !== 'direct' || !record.directFile) {
+    res.status(404).json({ error: 'SMART Health Link not found' });
+    return;
+  }
+  const recipient = Array.isArray(req.query.recipient) ? req.query.recipient[0] : req.query.recipient;
+  if (!isString(recipient) || !recipient) {
+    res.status(400).json({ error: 'Expected recipient query parameter' });
+    return;
+  }
+  const outcome = await validateSmartHealthLinkRecord(record);
+  if (outcome) {
+    res.status(400).json({ error: outcome });
+    return;
+  }
+  logSmartHealthLinkAccess(record, recipient);
+  res.status(200).contentType(SHL_CONTENT_TYPE_JOSE).send(record.directFile.encrypted);
 }
 
 async function resolveGeneratedSmartHealthLink(
   shlink: string,
+  recipient?: string,
   passcode?: string
 ): Promise<{ manifest: object; fhirResources: Resource[] }> {
   const payload = parseSmartHealthLink(shlink);
@@ -190,9 +289,23 @@ async function resolveGeneratedSmartHealthLink(
   if (outcome) {
     throw new Error(outcome);
   }
-  const manifest = buildSmartHealthLinkManifest(record);
+  if (record.mode === 'direct' && !recipient) {
+    throw new Error('Expected recipient query parameter');
+  }
   const fhirResources: Resource[] = [];
-  for (const file of record.files) {
+  if (record.mode === 'direct') {
+    if (!record.directFile) {
+      throw new Error('SMART Health Link payload not found');
+    }
+    logSmartHealthLinkAccess(record, recipient);
+    const { contentType, plaintext } = await decryptSmartHealthLinkFile(record.directFile.encrypted, payload.key);
+    if (contentType === SHL_CONTENT_TYPE_FHIR_JSON) {
+      fhirResources.push(JSON.parse(plaintext) as Resource);
+    }
+    return { manifest: {}, fhirResources };
+  }
+  const manifest = buildSmartHealthLinkManifest(record);
+  for (const file of record.manifestFiles ?? []) {
     const { contentType, plaintext } = await decryptSmartHealthLinkFile(file.embedded, payload.key);
     if (contentType === SHL_CONTENT_TYPE_FHIR_JSON) {
       fhirResources.push(JSON.parse(plaintext) as Resource);
@@ -219,7 +332,7 @@ async function decryptSmartHealthLinkFile(
 function buildSmartHealthLinkManifest(record: SmartHealthLinkRecord): object {
   return {
     status: 'finalized',
-    files: record.files,
+    files: record.manifestFiles ?? [],
   };
 }
 
@@ -257,8 +370,16 @@ function parseSmartHealthLink(input: string): SmartHealthLinkPayload {
 }
 
 function getSmartHealthLinkId(manifestUrl: string): string | undefined {
-  const match = /\/smart-health-links\/([^/]+)\/manifest\.json$/.exec(manifestUrl);
+  const match = /\/shl\/([^/]+)\/(?:manifest|payload)$/.exec(manifestUrl);
   return match?.[1];
+}
+
+function logSmartHealthLinkAccess(record: SmartHealthLinkRecord, recipient: string | undefined): void {
+  if (!recipient) {
+    return;
+  }
+  record.accessLog ??= [];
+  record.accessLog.push({ timestamp: new Date().toISOString(), recipient });
 }
 
 function hashPasscode(passcode: string): Promise<string> {
